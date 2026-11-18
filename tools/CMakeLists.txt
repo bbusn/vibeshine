@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.20)
 
 project(sunshine_tools)
 
+add_executable(moonlight-file-picker moonlight-file-picker.cpp)
+target_link_libraries(moonlight-file-picker ole32 uuid)
+install(TARGETS moonlight-file-picker RUNTIME DESTINATION tools)
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT DEFINED CMAKE_CUDA_STANDARD)

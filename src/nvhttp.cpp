@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -45,6 +46,11 @@
 #include "audio.h"
 #include "config.h"
 #include "confighttp.h"
+#include "microphone.h"
+#include "client_permissions.h"
+#include "host_file.h"
+#include "host_upload.h"
+#include "host_clipboard.h"
 #include "host_stream_control.h"
 #ifdef _WIN32
   #include "platform/windows/hotkey_manager.h"
@@ -2141,6 +2147,8 @@ namespace nvhttp {
   }
 
   struct named_cert_t {
+    pt::ptree apollo_state;
+    uint32_t apollo_permissions=client_permissions::default_client;
     std::string name;
     std::string uuid;
     std::string cert;
@@ -2278,7 +2286,8 @@ namespace nvhttp {
 
     pt::ptree named_cert_nodes;
     for (const auto &named_cert : client.named_devices) {
-      pt::ptree named_cert_node;
+      pt::ptree named_cert_node=named_cert.apollo_state;
+      named_cert_node.put("perm",named_cert.apollo_permissions);
       named_cert_node.put("name"s, named_cert.name);
       named_cert_node.put("cert"s, named_cert.cert);
       named_cert_node.put("uuid"s, named_cert.uuid);
@@ -2460,6 +2469,8 @@ namespace nvhttp {
               }
               named_cert_t named_cert;
               named_cert.name = element.get_child("name").get_value<std::string>();
+              named_cert.apollo_state=element;
+              named_cert.apollo_permissions=element.get<uint32_t>("perm",client_permissions::default_client)&client_permissions::all;
               named_cert.cert = element.get_child("cert").get_value<std::string>();
               named_cert.uuid = element.get_child("uuid").get_value<std::string>();
               named_cert.hdr_profile = element.get<std::string>("hdr_profile", "");
@@ -2773,11 +2784,14 @@ namespace nvhttp {
     return {};
   }
 
+  uint32_t client_permission_for_uuid(const std::string &uuid);
+
   // Vibeshine grants stream viewing to every enabled paired client. Downstream
   // permission models must additionally require their current view|launch mask.
   hardware_metrics::access_t hardware_metrics_access(req_https_t request) {
     const auto settings = config::get_hardware_metrics_settings();
-    return {settings.enabled, !resolve_client_identity_from_request(request).uuid.empty(), settings.interval_ms};
+    const auto identity=resolve_client_identity_from_request(request);
+    return {settings.enabled, client_permissions::any(client_permission_for_uuid(identity.uuid),client_permissions::view|client_permissions::launch), settings.interval_ms};
   }
 
   void write_hardware_metrics(resp_https_t response, const hardware_metrics::response_t &result) {
@@ -2812,6 +2826,20 @@ namespace nvhttp {
     return std::nullopt;
   }
 
+  uint32_t client_permission_for_uuid(const std::string &uuid) {
+    auto client=get_named_cert_by_uuid(uuid);
+    return client && client->enabled ? client->apollo_permissions : 0;
+  }
+  bool allow_client_request(resp_https_t response,req_https_t request,uint32_t permission) {
+    if(client_permissions::any(client_permission_for_uuid(get_client_uuid_from_request(request)),permission)) return true;
+    pt::ptree denied;
+    denied.put("root.<xmlattr>.status_code",403);
+    denied.put("root.<xmlattr>.status_message","Permission denied");
+    denied.put("root.gamesession",0);denied.put("root.resume",0);denied.put("root.cancel",0);
+    std::ostringstream xml;pt::write_xml(xml,denied);response->write(xml.str());
+    response->close_connection_after_response=true;
+    return false;
+  }
   std::mutex launch_request_mutex;
   // Configured-app process transitions must be serialized independently from
   // RTSP admission. Synthetic remote controls use per-entry admission and do
@@ -3150,6 +3178,8 @@ namespace nvhttp {
 
     launch_session->host_audio = host_audio;
     auto client_settings = get_named_cert_by_uuid(launch_session->client_uuid);
+    launch_session->client_permission=client_settings ? client_settings->apollo_permissions : client_permissions::default_client;
+    if(get_arg(args,"apolloMic","0")=="1") launch_session->microphone_token=microphone::token();
     struct parsed_display_mode_t {
       int width = 0;
       int height = 0;
@@ -3407,6 +3437,7 @@ namespace nvhttp {
         0;
     launch_session->enable_hdr = util::from_view(get_arg(args, "hdrMode", "0"));
     launch_session->client_vrr_requested = util::from_view(get_arg(args, "clientVrrRequested", "0"));
+    launch_session->client_stream_options = static_cast<std::uint32_t>(util::from_view(get_arg(args, "streamOptions", "0")));
     // Resume requests usually omit appid. Resolve the running application's
     // preference as well, before display preparation and HDR request overrides.
     auto color_app_ctx = launch_app_ctx;
@@ -3489,8 +3520,7 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_message", std::string(status_message));
     std::ostringstream data;
     pt::write_xml(data, tree);
-    auto &response = session.async_insert_pin.response;
-    try {
+    auto close_response = [&](auto &response) { try {
       if (response.has_left() && response.left()) {
         response.left()->close_connection_after_response = true;
         response.left()->write(data.str());
@@ -3502,7 +3532,10 @@ namespace nvhttp {
       BOOST_LOG(debug) << "Closing a pending pairing response failed: " << error.what();
     } catch (...) {
       BOOST_LOG(debug) << "Closing a pending pairing response failed";
-    }
+    }};
+    close_response(session.async_insert_pin.response);
+    for (auto &response : session.async_insert_pin.duplicate_responses) close_response(response);
+    session.async_insert_pin.duplicate_responses.clear();
   }
 
   void expire_pairing_sessions_locked(const std::chrono::steady_clock::time_point now) {
@@ -3825,6 +3858,23 @@ namespace nvhttp {
           return;
         }
         if (replacing) {
+          // A transport retry is the same PIN request, not a replacement. Keep
+          // its salt, deadline and approved phase immutable, and answer every
+          // waiting copy when the administrator approves the original PIN.
+          if (same_identity && existing->second.async_insert_pin.salt == salt) {
+            auto &pending = existing->second.async_insert_pin;
+            if (!pending.approved_response.empty()) {
+              response->write(pending.approved_response);
+            } else if (pending.duplicate_responses.size() < 4) {
+              pending.duplicate_responses.emplace_back(std::move(response));
+            } else {
+              tree.put("root.<xmlattr>.status_code", 429);
+              tree.put("root.<xmlattr>.status_message", "Too many duplicate pairing requests");
+              return;
+            }
+            fg.disable();
+            return;
+          }
           close_pending_pairing_response(existing->second, 409, "Pairing request replaced by a newer request from the same client"sv);
           map_id_sess.erase(existing);
         }
@@ -3973,6 +4023,16 @@ namespace nvhttp {
     }
 
     // reset async_response
+    sess.async_insert_pin.approved_response = data.str();
+    for (auto &duplicate : sess.async_insert_pin.duplicate_responses) {
+      try {
+        if (duplicate.has_left() && duplicate.left()) duplicate.left()->write(data.str());
+        else if (duplicate.has_right() && duplicate.right()) duplicate.right()->write(data.str());
+      } catch (const std::exception &error) {
+        BOOST_LOG(debug) << "Writing a duplicate pairing response failed: " << error.what();
+      }
+    }
+    sess.async_insert_pin.duplicate_responses.clear();
     async_response = std::decay_t<decltype(async_response.left())>();
     // response to the current request
     return true;
@@ -4003,6 +4063,26 @@ namespace nvhttp {
     tree.put("root.uniqueid", http::unique_id);
     tree.put("root.HttpsPort", net::map_port(PORT_HTTPS));
     tree.put("root.HardwareMetricsVersion", metrics_supported ? 1 : 0);
+    tree.put("root.Permission",0);
+    if constexpr(std::is_same_v<SunshineHTTPS,T>) {
+      tree.put("root.Permission",client_permission_for_uuid(get_client_uuid_from_request(request)));
+    }
+#ifdef _WIN32
+    tree.put("root.ApolloMicrophone",1);
+    // The microphone may arrive compressed (Opus) instead of as raw samples.
+    tree.put("root.ApolloMicrophoneOpus",1);
+    // Bits of streamOptions this host understands in a launch request.
+    tree.put("root.StreamOptions", (config::stream.video_adaptive_resolution ? 0x1 : 0) | (config::stream.video_equal_packets ? 0x2 : 0) | 0x30);
+    if constexpr(std::is_same_v<SunshineHTTPS,T>) {
+      tree.put("root.HostClipboardCopy",1);
+      tree.put("root.HostFileDownload",client_permissions::any(client_permission_for_uuid(get_client_uuid_from_request(request)),client_permissions::file_download) ? 1 : 0);
+      // Present on a host that can receive files; 1 when this client may send them.
+      tree.put("root.HostFileUpload",client_permissions::any(client_permission_for_uuid(get_client_uuid_from_request(request)),client_permissions::file_upload) ? 1 : 0);
+    }
+#endif
+    tree.put("root.RuntimeBitrate",1);
+    // The stream's control channel also accepts bitrate requests (see stream.cpp).
+    tree.put("root.RuntimeBitrateControl",1);
     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
       if (pair_status) {
         tree.put("root.PowerActionVersion", 1);
@@ -4206,6 +4286,10 @@ namespace nvhttp {
     std::list<std::string> connected_uuids = rtsp_stream::get_all_session_client_uuids();
     for (const auto &named_cert : client.named_devices) {
       nlohmann::json named_cert_node;
+      named_cert_node["perm"] = named_cert.apollo_permissions;
+      named_cert_node["allow_clipboard_read"] = client_permissions::any(named_cert.apollo_permissions,client_permissions::clipboard_read);
+      named_cert_node["allow_file_download"] = client_permissions::any(named_cert.apollo_permissions,client_permissions::file_download);
+      named_cert_node["allow_file_upload"] = client_permissions::any(named_cert.apollo_permissions,client_permissions::file_upload);
       named_cert_node["name"] = named_cert.name;
       named_cert_node["uuid"] = named_cert.uuid;
       named_cert_node["enabled"] = named_cert.enabled;
@@ -4347,9 +4431,9 @@ namespace nvhttp {
     const remote_session::caller_t caller {
       .uuid = identity.uuid,
       .paired = !identity.uuid.empty(),
-      .may_view = !identity.uuid.empty(),
-      .may_launch = !identity.uuid.empty(),
-      .may_terminate = !identity.uuid.empty(),
+      .may_view = client_permissions::any(client_permission_for_uuid(identity.uuid),client_permissions::view|client_permissions::launch),
+      .may_launch = client_permissions::any(client_permission_for_uuid(identity.uuid),client_permissions::launch),
+      .may_terminate = client_permissions::any(client_permission_for_uuid(identity.uuid),client_permissions::launch),
     };
     const remote_session::game_t game {
       .running = current_appid > 0,
@@ -4486,6 +4570,15 @@ namespace nvhttp {
     const bool selected_monitor_profile = selected_app && selected_app->remote_monitor_profile;
     if (selected_monitor_profile) synthetic_control = remote_session::control_e::monitor;
     if (cached_running_game) synthetic_control = remote_session::control_e::running_game;
+    const auto granted=client_permission_for_uuid(request_identity.uuid);
+    const bool joining_current=current_appid>0 && (
+      synthetic_control==remote_session::control_e::input ||
+      synthetic_control==remote_session::control_e::running_game ||
+      (selected_app && util::from_view(selected_app->id)==current_appid));
+    if(!client_permissions::any(granted,joining_current ? client_permissions::view|client_permissions::launch : client_permissions::launch)) {
+      tree.put("root.resume",0);tree.put("root.<xmlattr>.status_code",403);
+      tree.put("root.<xmlattr>.status_message","Permission denied");return;
+    }
     // A cached Moonlight tile must not start a removed built-in. Explicit
     // monitor profiles remain independent, as do reconnecting owners.
     const bool removed_builtin = !selected_monitor_profile && system_remote_app_removed(synthetic_control);
@@ -4520,9 +4613,9 @@ namespace nvhttp {
       const remote_session::caller_t caller {
         .uuid = identity.uuid,
         .paired = !identity.uuid.empty(),
-        .may_view = !identity.uuid.empty(),
-        .may_launch = !identity.uuid.empty(),
-        .may_terminate = !identity.uuid.empty(),
+        .may_view = client_permissions::any(client_permission_for_uuid(identity.uuid),client_permissions::view|client_permissions::launch),
+        .may_launch = client_permissions::any(client_permission_for_uuid(identity.uuid),client_permissions::launch),
+        .may_terminate = client_permissions::any(client_permission_for_uuid(identity.uuid),client_permissions::launch),
       };
       const auto owner = remote_role_gate_snapshot_for_client(identity.uuid).owner;
       if (removed_builtin && !((synthetic_control == remote_session::control_e::input && owner.role == remote_session::role_e::input) ||
@@ -4890,6 +4983,11 @@ launch_session->exact_target_hold.reset();
       tree.put("root.<xmlattr>.status_code", 200);
       tree.put("root.sessionUrl0", std::format("{}{}:{}", launch_session->rtsp_url_scheme, net::addr_to_url_escaped_string(request->local_endpoint().address()), static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))));
       tree.put("root.gamesession", 1);
+    if (!launch_session->microphone_token.empty()) {
+      tree.put("root.ApolloMicrophoneToken",launch_session->microphone_token);
+      tree.put("root.ApolloMicrophonePort",net::map_port(stream::AUDIO_STREAM_PORT));
+    }
+
       return;
     }
     std::unique_lock normal_transition_lock {normal_http_app_transition_mutex};
@@ -5355,6 +5453,11 @@ launch_session->exact_target_hold.reset();
       )
     );
     tree.put("root.gamesession", 1);
+    if (!launch_session->microphone_token.empty()) {
+      tree.put("root.ApolloMicrophoneToken",launch_session->microphone_token);
+      tree.put("root.ApolloMicrophonePort",net::map_port(stream::AUDIO_STREAM_PORT));
+    }
+
 #ifdef _WIN32
     tree.put("root.VirtualDisplayDriverReady", proc::vDisplayDriverStatus.load(std::memory_order_acquire) == VDISPLAY::DRIVER_STATUS::OK);
 #elif defined(__linux__)
@@ -5987,6 +6090,11 @@ launch_session->exact_target_hold.reset();
       )
     );
     tree.put(std::string {"root."} + std::string {remote_session::stream_start_response_key(launched_from_applist)}, 1);
+    if (!launch_session->microphone_token.empty()) {
+      tree.put("root.ApolloMicrophoneToken",launch_session->microphone_token);
+      tree.put("root.ApolloMicrophonePort",net::map_port(stream::AUDIO_STREAM_PORT));
+    }
+
 #ifdef _WIN32
     tree.put("root.VirtualDisplayDriverReady", proc::vDisplayDriverStatus.load(std::memory_order_acquire) == VDISPLAY::DRIVER_STATUS::OK);
 #elif defined(__linux__)
@@ -6135,6 +6243,7 @@ launch_session->exact_target_hold.reset();
       cleanup_virtual_display_if_idle();
     }
 #endif
+    tree.put("root.cancel_complete",!preserve_deferred_launch && proc::proc.running()<=0 && rtsp_stream::session_count_no_cleanup()==0 ? 1 : 0);
   }
 
   void appasset(resp_https_t response, req_https_t request) {
@@ -6169,6 +6278,147 @@ launch_session->exact_target_hold.reset();
     response->write(SimpleWeb::StatusCode::success_ok, image.value_or(std::string {}), headers);
     response->close_connection_after_response = true;
   }
+
+#ifdef _WIN32
+  bool file_authorized(const std::string &owner) {
+    return !owner.empty() && client_permissions::any(client_permission_for_uuid(owner),client_permissions::file_download);
+  }
+
+  void file_json(resp_https_t response,int status,nlohmann::json body) {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type","application/json");headers.emplace("Cache-Control","no-store");
+    response->close_connection_after_response=true;
+    response->write(static_cast<SimpleWeb::StatusCode>(status),body.dump(),headers);
+  }
+
+  bool clipboard_authorized(const std::string &owner) {
+    const auto granted=client_permission_for_uuid(owner);
+    return !owner.empty() && client_permissions::any(granted,client_permissions::clipboard_read) &&
+      client_permissions::any(granted,client_permissions::keyboard) && rtsp_stream::has_running_video_for_client(owner);
+  }
+
+  void copy_host_selection(resp_https_t response,req_https_t request) {
+    const auto owner=get_client_uuid_from_request(request);
+    if(!clipboard_authorized(owner)) {file_json(response,403,{{"error","permission"}});return;}
+    try {
+      auto result=host_clipboard::copy_selection();
+      if(!clipboard_authorized(owner)) {file_json(response,403,{{"error","permission"}});return;}
+      if(result.status==204) {
+        SimpleWeb::CaseInsensitiveMultimap headers;
+        headers.emplace("Cache-Control","no-store");
+        response->close_connection_after_response=true;
+        response->write(SimpleWeb::StatusCode::success_no_content,std::string{},headers);
+      } else file_json(response,result.status,result.status==200 ? nlohmann::json{{"text",std::move(result.text)}} : nlohmann::json{{"error","copy"}});
+    } catch(...) {file_json(response,503,{{"error","copy"}});}
+  }
+
+  struct file_send_state {
+    resp_https_t response;
+    std::shared_ptr<host_file::job> file;
+    uint64_t offset;
+    std::string owner;
+    ~file_send_state(){file->sending=false;}
+  };
+
+  void send_file_chunk(std::shared_ptr<file_send_state> state) {
+    if(!file_authorized(state->owner)) {state->response->close_connection_after_response=true;return;}
+    char buffer[128*1024];uint32_t received=0;
+    DWORD count=static_cast<DWORD>(std::min<uint64_t>(sizeof(buffer),state->file->size-state->offset));
+    if(!count) return;
+    if(!state->file->read(state->offset,buffer,count,received) || received!=count) {
+      state->response->close_connection_after_response=true;return;
+    }
+    state->response->write(buffer,received);state->offset+=received;
+    if(state->offset<state->file->size) state->response->send([state](const auto &error){if(!error) send_file_chunk(state);});
+  }
+
+  void host_file_request(host_file::manager &manager,resp_https_t response,req_https_t request,const std::string &operation) {
+    const auto owner=get_client_uuid_from_request(request);
+    if(!file_authorized(owner)) {file_json(response,403,{{"error","permission"}});return;}
+    if(operation=="pick") {
+      if(!rtsp_stream::has_running_video_for_client(owner)) {file_json(response,409,{{"error","session"}});return;}
+      auto args=request->parse_query_string();const std::string request_id=get_arg(args,"id","");
+      if(request_id.size()!=36 || request_id.find_first_not_of("0123456789abcdefABCDEF-")!=std::string::npos) {file_json(response,400,{{"error","request"}});return;}
+      auto job=manager.pick(uuid_util::uuid_t::generate().string(),owner,request_id);
+      if(!job) {file_json(response,429,{{"error","busy"}});return;}
+      file_json(response,200,job->status());return;
+    }
+    auto args=request->parse_query_string();std::string id=get_arg(args,"id","");
+    if(operation=="release" && id.empty()) {manager.cancel_pending(owner);file_json(response,200,{{"ok",true}});return;}
+    auto job=manager.find(id,owner);
+    if(!job) {file_json(response,404,{{"error","expired"}});return;}
+    if(operation=="release") {manager.release(id,owner);file_json(response,200,{{"ok",true}});return;}
+    auto status=job->status();
+    if(operation=="status") {file_json(response,200,std::move(status));return;}
+    if(status["state"]!="ready") {file_json(response,409,{{"error","pending"}});return;}
+    uint64_t offset=0;
+    auto range=request->header.find("Range");
+    if(range!=request->header.end()) {
+      const auto &value=range->second;
+      if(value.size()<8 || value.substr(0,6)!="bytes=" || value.back()!='-') {file_json(response,416,{{"error","range"}});return;}
+      auto digits=std::string_view(value).substr(6,value.size()-7);
+      auto parsed=std::from_chars(digits.data(),digits.data()+digits.size(),offset);
+      if(parsed.ec!=std::errc{} || parsed.ptr!=digits.data()+digits.size() || offset>=job->size) {file_json(response,416,{{"error","range"}});return;}
+    }
+    if(job->sending.exchange(true)) {file_json(response,409,{{"error","busy"}});return;}
+    auto state=std::make_shared<file_send_state>();state->response=response;state->file=job;state->owner=owner;state->offset=offset;
+    response->close_connection_after_response=true;
+    std::ostringstream header;
+    header<<"HTTP/1.1 "<<(offset ? "206 Partial Content" : "200 OK")<<"\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Length: "<<(job->size-offset)<<"\r\n";
+    if(offset) header<<"Content-Range: bytes "<<offset<<"-"<<(job->size-1)<<"/"<<job->size<<"\r\n";
+    header<<"\r\n";
+    // The string overload creates another HTTP response. These already-framed headers must be raw bytes.
+    const auto wire_header=header.str();
+    response->write(wire_header.data(),static_cast<std::streamsize>(wire_header.size()));
+    send_file_chunk(std::move(state));
+  }
+
+  bool upload_authorized(const std::string &owner) {
+    return !owner.empty() && client_permissions::any(client_permission_for_uuid(owner),client_permissions::file_upload);
+  }
+
+  /// A reply that leaves the connection open: a file is many requests, and a TLS
+  /// handshake for each would cost more than the chunk it carries.
+  void upload_json(resp_https_t response,const host_upload::reply &reply) {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type","application/json");headers.emplace("Cache-Control","no-store");
+    response->write(static_cast<SimpleWeb::StatusCode>(reply.status),reply.body.dump(),headers);
+  }
+
+  /**
+   * @brief One chunk of a file a client sends to this PC (see host_upload.h).
+   *
+   * POST /host-file/upload?id=<uuid>&offset=<n>&last=<0|1>[&size=<total>][&name=<file name>]
+   * with the chunk as body, and POST /host-file/discard?id=<uuid> to give up.
+   * No video session is required: a transfer outlives the stream that started it.
+   */
+  void host_upload_request(host_upload::manager &manager,resp_https_t response,req_https_t request,bool discard) {
+    const auto owner=get_client_uuid_from_request(request);
+    if(!upload_authorized(owner)) {upload_json(response,{403,{{"error","permission"}}});return;}
+    auto args=request->parse_query_string();
+    const std::string id=get_arg(args,"id","");
+    if(id.size()!=36 || id.find_first_not_of("0123456789abcdefABCDEF-")!=std::string::npos) {upload_json(response,{400,{{"error","request"}}});return;}
+    if(discard) {manager.discard(id,owner);upload_json(response,{200,{{"ok",true}}});return;}
+    const auto number=[&](const char *key,std::int64_t fallback,std::int64_t &value) {
+      const std::string text=get_arg(args,key,"");
+      if(text.empty()) {value=fallback;return true;}
+      const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value);
+      return parsed.ec==std::errc{} && parsed.ptr==text.data()+text.size();
+    };
+    std::int64_t offset=0,size=-1,last=0;
+    if(!number("offset",0,offset) || !number("size",-1,size) || !number("last",0,last) || offset<0 || size<-1 || (last!=0 && last!=1)) {
+      upload_json(response,{400,{{"error","request"}}});return;
+    }
+    const std::string body=request->content.string();
+    auto reply=manager.chunk(id,owner,get_arg(args,"name",""),size,static_cast<std::uint64_t>(offset),body,last==1);
+    if(reply.status==200 && reply.body.value("state","")=="done") {
+      BOOST_LOG(info) << "Received a file of "sv << reply.body.value("received",std::uint64_t{0}) << " bytes from a paired client into Downloads"sv;
+    } else if(reply.status!=200 && reply.status!=409) {
+      BOOST_LOG(warning) << "File transfer from a paired client failed: "sv << reply.body.value("error","") << " ("sv << reply.status << ')';
+    }
+    upload_json(response,reply);
+  }
+#endif
 
   void setBitrate(resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
@@ -6559,6 +6809,25 @@ launch_session->exact_target_hold.reset();
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
     https_server.default_resource["POST"] = not_found<SunshineHTTPS>;
+#ifdef _WIN32
+    https_server.resource["^/clipboard/copy$"]["POST"]=[run_discovery_nvhttp](auto response,auto request) {
+      run_discovery_nvhttp([response=std::move(response),request=std::move(request)]() mutable {
+        copy_host_selection(std::move(response),std::move(request));
+      });
+    };
+    auto file_manager=std::make_shared<host_file::manager>();
+    for(const std::string operation:{"pick","status","content","release"}) {
+      https_server.resource["^/host-file/"+operation+"$"][operation=="pick" || operation=="release" ? "POST" : "GET"]=[file_manager,operation](auto response,auto request){
+        host_file_request(*file_manager,std::move(response),std::move(request),operation);
+      };
+    }
+    auto upload_manager=std::make_shared<host_upload::manager>();
+    for(const bool discard:{false,true}) {
+      https_server.resource[discard ? "^/host-file/discard$" : "^/host-file/upload$"]["POST"]=[upload_manager,discard](auto response,auto request){
+        host_upload_request(*upload_manager,std::move(response),std::move(request),discard);
+      };
+    }
+#endif
     https_server.resource["^/serverinfo$"]["GET"] = [run_discovery_nvhttp](auto resp, auto req) {
       run_discovery_nvhttp([resp = std::move(resp), req = std::move(req)]() mutable {
         serverinfo<SunshineHTTPS>(std::move(resp), std::move(req));
@@ -6595,11 +6864,14 @@ launch_session->exact_target_hold.reset();
     https_server.resource["^/unpair/?$"]["GET"] = unpair<SunshineHTTPS>;
     https_server.resource["^/unpair/?$"]["POST"] = unpair<SunshineHTTPS>;
     https_server.resource["^/applist$"]["GET"] = [run_discovery_nvhttp](auto resp, auto req) {
+      if(!allow_client_request(resp,req,client_permissions::list)) return;
       run_discovery_nvhttp([resp = std::move(resp), req = std::move(req)]() mutable {
         applist(std::move(resp), std::move(req));
       });
     };
-    https_server.resource["^/appasset$"]["GET"] = appasset;
+    https_server.resource["^/appasset$"]["GET"] = [](auto resp,auto req) {
+      if(allow_client_request(resp,req,client_permissions::actions)) appasset(resp,req);
+    };
     https_server.resource["^/launch$"]["GET"] = [&host_audio, run_blocking_nvhttp
 #if defined(__linux__) && !defined(_WIN32)
                                                  , run_linux_start_nvhttp
@@ -6607,6 +6879,7 @@ launch_session->exact_target_hold.reset();
     ](auto resp, auto req) {
       const auto trace_id = dispatch::next_trace_id();
       BOOST_LOG(info) << "NVHTTP launch trace #" << trace_id << " entered GET /launch route.";
+      if(!allow_client_request(resp,req,client_permissions::view|client_permissions::launch)) return;
       const auto trace_observer = [trace_id](const dispatch::trace_event_t &event) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(event.elapsed).count();
         BOOST_LOG(info) << "NVHTTP launch trace #" << trace_id << ' '
@@ -6643,6 +6916,7 @@ launch_session->exact_target_hold.reset();
     ](auto resp, auto req) {
       const auto trace_id = dispatch::next_trace_id();
       BOOST_LOG(info) << "NVHTTP Resume trace #" << trace_id << " entered GET /resume route.";
+      if(!allow_client_request(resp,req,client_permissions::view|client_permissions::launch)) return;
       const auto trace_observer = [trace_id](const dispatch::trace_event_t &event) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(event.elapsed).count();
         BOOST_LOG(info) << "NVHTTP Resume trace #" << trace_id << ' '
@@ -6673,12 +6947,14 @@ launch_session->exact_target_hold.reset();
 #endif
     };
     https_server.resource["^/cancel$"]["GET"] = [run_blocking_nvhttp](auto resp, auto req) {
+      if(!allow_client_request(resp,req,client_permissions::launch)) return;
       run_blocking_nvhttp(resp, "cancel", [resp, req = std::move(req)]() mutable {
         std::lock_guard lock {launch_request_mutex};
         cancel(std::move(resp), std::move(req));
       });
     };
     https_server.resource["^/bitrate$"]["GET"] = [run_blocking_nvhttp](auto response, auto request) {
+      if(!allow_client_request(response,request,client_permissions::view|client_permissions::launch)) return;
       run_blocking_nvhttp(response, "bitrate", [response, request = std::move(request)]() mutable {
         setBitrate(std::move(response), std::move(request));
       });
@@ -6907,6 +7183,50 @@ launch_session->exact_target_hold.reset();
       save_state();
     }
     return updated;
+  }
+
+  bool set_client_clipboard_read(std::string_view uuid,bool allowed) {
+    const bool fresh_state=config::sunshine.flags[config::flag::FRESH_STATE];
+    if(!fresh_state && !authorization_state_ready.load(std::memory_order_acquire)) return false;
+    if(!fresh_state) statefile::migrate_recent_state_keys();
+    std::lock_guard state_lock(statefile::state_mutex());
+    std::lock_guard client_lock(client_mutex);
+    for(auto &client:client_root.named_devices) {
+      if(client.uuid!=uuid) continue;
+      const auto previous=client.apollo_permissions;
+      if(allowed) client.apollo_permissions|=client_permissions::clipboard_read;
+      else client.apollo_permissions&=~client_permissions::clipboard_read;
+      const bool saved=fresh_state || save_state_snapshot_locked(client_root);
+      if(!saved && allowed) client.apollo_permissions=previous;
+      return saved;
+    }
+    return false;
+  }
+
+  bool set_client_file_download(std::string_view uuid,bool allowed) {
+    bool updated=false;
+    {
+      std::lock_guard<std::mutex> lock(client_mutex);
+      for(auto &client:client_root.named_devices) if(client.uuid==uuid) {
+        if(allowed) client.apollo_permissions|=client_permissions::file_download;
+        else client.apollo_permissions&=~client_permissions::file_download;
+        updated=true;break;
+      }
+    }
+    if(updated) save_state();return updated;
+  }
+
+  bool set_client_file_upload(std::string_view uuid,bool allowed) {
+    bool updated=false;
+    {
+      std::lock_guard<std::mutex> lock(client_mutex);
+      for(auto &client:client_root.named_devices) if(client.uuid==uuid) {
+        if(allowed) client.apollo_permissions|=client_permissions::file_upload;
+        else client.apollo_permissions&=~client_permissions::file_upload;
+        updated=true;break;
+      }
+    }
+    if(updated) save_state();return updated;
   }
 
   bool set_client_hdr_profile(const std::string &uuid, const std::string &hdr_profile) {

@@ -32,6 +32,9 @@ interface PairedDevice {
   uuid: string;
   enabled: boolean;
   allow_sleep?: boolean;
+  allow_clipboard_read?: boolean;
+  allow_file_download?: boolean;
+  allow_file_upload?: boolean;
   connected: boolean;
   last_seen?: number | string | null;
   hdr_profile?: string | null;
@@ -173,6 +176,9 @@ function normalizeDevice(device: unknown, index: number): PairedDevice {
     name: stringValue(raw.name),
     enabled: booleanValue(raw.enabled, true),
     allow_sleep: raw.allow_sleep === true,
+    allow_clipboard_read: raw.allow_clipboard_read === true,
+    allow_file_download: raw.allow_file_download === true,
+    allow_file_upload: raw.allow_file_upload === true,
     connected: booleanValue(raw.connected, false),
     last_seen:
       typeof raw.last_seen === 'number' || typeof raw.last_seen === 'string' ? raw.last_seen : null,
@@ -355,6 +361,9 @@ function draftFromDevice(device: PairedDevice): ClientDeviceDraft {
   return {
     name: device.name,
     allowSleep: device.allow_sleep === true,
+    allowClipboardRead: device.allow_clipboard_read === true,
+    allowFileDownload: device.allow_file_download === true,
+    allowFileUpload: device.allow_file_upload === true,
     enabled: device.enabled,
     displayMode: device.display_mode ?? '',
     displayOverrideEnabled,
@@ -568,6 +577,9 @@ function updatePayload(device: PairedDevice, draft: ClientDeviceDraft): Record<s
     uuid: device.uuid,
     name: draft.name.trim(),
     allow_sleep: draft.allowSleep,
+    allow_clipboard_read: draft.allowClipboardRead === true,
+    allow_file_download: draft.allowFileDownload === true,
+    allow_file_upload: draft.allowFileUpload === true,
     enabled: draft.enabled,
     display_mode: draft.displayMode.trim(),
     output_name_override: outputName,
@@ -594,6 +606,9 @@ function updatePayload(device: PairedDevice, draft: ClientDeviceDraft): Record<s
 const draftScalarKeys = [
   'name',
   'allowSleep',
+  'allowClipboardRead',
+  'allowFileDownload',
+  'allowFileUpload',
   'enabled',
   'displayMode',
   'displayOverrideEnabled',

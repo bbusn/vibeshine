@@ -27,6 +27,7 @@ namespace input {
    */
   void reset(std::shared_ptr<input_t> &input);
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data);
+  void set_client_permissions(const std::shared_ptr<input_t> &input,uint32_t mask);
 
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init();
 

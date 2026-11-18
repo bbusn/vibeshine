@@ -432,7 +432,8 @@ namespace stream::pacing {
     std::size_t payload_blocksize,
     std::size_t wire_bytes,
     int fec_percentage,
-    std::size_t min_parity_packets
+    std::size_t min_parity_packets,
+    std::size_t wanted_parity_packets = 0
   ) {
     if (bitrate_kbps <= 0 || framerate <= 0 || payload_blocksize == 0) {
       return 0;
@@ -451,7 +452,7 @@ namespace stream::pacing {
     std::size_t packets = 0;
     for (std::size_t remaining = total_shards, block = 0; block < blocks && remaining > 0; ++block) {
       const auto data = block + 1 == blocks ? remaining : std::min(per_block, remaining);
-      packets += fec_off ? data : fec_expanded_packets(data, int(percentage), min_parity_packets);
+      packets += fec_off ? data : fec_expanded_packets(data, int(percentage), block_min_parity(data, min_parity_packets, wanted_parity_packets));
       remaining -= data;
     }
     const auto bits_per_second = double(packets) * double(wire_bytes) * 8. * double(framerate);

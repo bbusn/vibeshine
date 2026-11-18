@@ -277,6 +277,13 @@ namespace config {
     int video_max_batch_size_kb;
     bool pacing_batch_demand_limit;  ///< Experimental demand-based ordinary-video pacing quantum and batch sizing (default off).
     bool host_adaptive_pacing;  ///< Experimental loss-responsive packet spacing for ordinary video, never changing encoder bitrate or FPS (default off).
+    bool host_adaptive_fec;  ///< Vary ordinary-video parity with the loss the client reports, around fec_percentage (default on).
+    bool video_short_packets;  ///< Send single-packet video frames without their zero padding (default on).
+    bool video_key_frame_spacing;  ///< Hold a key frame request until the previous key frame can have arrived (default on).
+    bool video_adaptive_resolution;  ///< Encode below the client's size while the quantiser shows the stream short of bits, for clients that follow (default on).
+    bool video_equal_packets;  ///< Size each frame's packets evenly instead of zero-filling the last one, for clients that follow (default on).
+    bool video_loss_protection;  ///< With host_adaptive_fec: more parity after a frame lost by a few packets, slower relaxation on a link that keeps losing (default on).
+    int video_quality_cap;  ///< Quantiser floor: 0 none (default), 1 light, 2 medium, 3 strong. A client may ask for more.
     int pyrowave_critical_fec_percentage;  ///< Parity on the PyroWave shards holding the coarsest wavelet level (at least 2 shards); 0 = none.
 
     // Video encryption settings for LAN and WAN streams

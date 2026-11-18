@@ -336,6 +336,9 @@ set(OPENSSL_LIBRARIES
 list(PREPEND PLATFORM_LIBRARIES
         ${CURL_STATIC_LIBRARIES}
         advapi32
+        bcrypt
+        uuid
+        winmm
         avrt
         cfgmgr32
         d3d11
@@ -360,6 +363,7 @@ list(PREPEND PLATFORM_LIBRARIES
         synchronization.lib
         Windowscodecs
         userenv
+        wtsapi32
         wintrust
         ws2_32
         wsock32

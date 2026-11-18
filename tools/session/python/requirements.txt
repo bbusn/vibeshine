@@ -1,0 +1,12 @@
+faster-whisper==1.2.1
+ctranslate2==4.8.5
+numpy==2.5.4
+scipy==1.18.1
+soundfile==0.14.0
+requests==2.34.2
+pyarrow==26.0.1
+grpcio==1.85.1
+grpcio-tools==1.85.1
+protobuf==7.36.2
+PyJWT==2.15.1
+cryptography==50.0.2

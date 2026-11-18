@@ -53,6 +53,8 @@ extern "C" {
 #include "video_framerate_policy.h"
 #include "video_encoder_probe_policy.h"
 #include "video_policy.h"
+#include "video_quality_cap.h"
+#include "video_resolution_scaler.h"
 #include "webrtc_stream.h"
 
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
@@ -3620,6 +3622,20 @@ namespace video {
         BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
       }
 
+      {
+        // Encoders that know it attach the frame's quality to the packet, as a lambda.
+        size_t stats_size = 0;
+        const auto *stats = av_packet_get_side_data(av_packet, AV_PKT_DATA_QUALITY_STATS, &stats_size);
+        if (stats && stats_size >= 4) {
+          const auto lambda = std::uint32_t(stats[0]) | std::uint32_t(stats[1]) << 8 | std::uint32_t(stats[2]) << 16 | std::uint32_t(stats[3]) << 24;
+          session.last_frame_qp = static_cast<int>(lambda / FF_QP2LAMBDA);
+        } else {
+          session.last_frame_qp = -1;
+        }
+        session.last_frame_key = (av_packet->flags & AV_PKT_FLAG_KEY) != 0;
+        session.last_frame_bytes = av_packet->size > 0 ? static_cast<std::size_t>(av_packet->size) : 0;
+      }
+
       if (session.inject) {
         if (session.inject == 1) {
           auto h264 = cbs::make_sps_h264(ctx.get(), av_packet);
@@ -3668,6 +3684,9 @@ namespace video {
       BOOST_LOG(error) << "NvENC returned empty packet";
       return -1;
     }
+    session.last_frame_qp = encoded_frame.average_qp;
+    session.last_frame_key = encoded_frame.idr;
+    session.last_frame_bytes = encoded_frame.data.size();
 
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
     packet->channel_data = channel_data;
@@ -4308,6 +4327,11 @@ namespace video {
       BOOST_LOG(info) << "Streaming bitrate is " << bitrate;
       ctx->rc_max_rate = bitrate;
       ctx->bit_rate = bitrate;
+      if (const int floor = quality_cap::min_qp(config.quality_cap, config.videoFormat); floor > 0 && !hardware) {
+        // The software encoders take the session's quality cap as their quantiser floor.
+        ctx->qmin = floor;
+        BOOST_LOG(info) << "Quality cap: quantiser floor "sv << floor;
+      }
 
       if (encoder.flags & CBR_WITH_VBR) {
         // Ensure rc_max_bitrate != bit_rate to force VBR mode
@@ -5019,9 +5043,21 @@ namespace video {
     std::chrono::steady_clock::time_point initialization_deadline,
     initialization_cancel_t initialization_cancelled,
     std::optional<hdr_info_raw_t> &last_hdr_info,
-    rtx_hdr_metadata_refresh_state_t &rtx_hdr_metadata_refresh
+    rtx_hdr_metadata_refresh_state_t &rtx_hdr_metadata_refresh,
+    scaling::scaler_t &resolution_scaler
   ) {
     const encoder_t *session_encoder = &encoder;
+    // The encoder may work below the client's size when the stream is short of bits.
+    // The client's size itself, and with it the pointer's frame of reference, stays
+    // what was negotiated: only this copy, which sizes the encoder, is scaled.
+    config_t scaled_config;
+    const config_t *encoder_config = &config;
+    if (!prepared_session && resolution_scaler.percent() != 100) {
+      scaled_config = config;
+      scaled_config.width = scaling::scaled_dimension(config.width, resolution_scaler.percent());
+      scaled_config.height = scaling::scaled_dimension(config.height, resolution_scaler.percent());
+      encoder_config = &scaled_config;
+    }
     const int effective_encoding_framerate_milli_fps = framerate_policy::effective_encoding_framerate_milli_fps(
       config.encodingFramerate,
       config.framerate
@@ -5031,7 +5067,7 @@ namespace video {
     auto session = prepared_session ?
                      std::move(prepared_session) :
                      make_encode_session(
-                       disp.get(), encoder, config, disp->width, disp->height,
+                       disp.get(), encoder, *encoder_config, disp->width, disp->height,
                        std::move(encode_device), initialization_deadline, initialization_cancelled,
                        &initialization_was_cancelled, &initialization_gate_contended);
 #if defined(__linux__)
@@ -5369,8 +5405,10 @@ namespace video {
         }
       }
       if (latest_bitrate) {
+        // The event carries the encoder bitrate. The bitrate the client asked for is
+        // recorded by whoever raised it and may be a larger total budget.
         config.bitrate = *latest_bitrate;
-        config.client_requested_bitrate = *latest_bitrate;
+        resolution_scaler.on_bitrate_change(std::chrono::steady_clock::now());
         if (session->set_bitrate(*latest_bitrate)) {
           BOOST_LOG(info) << "Applied runtime bitrate "sv << *latest_bitrate << " kbps (live)"sv;
         } else if (frame_nr > 1) {
@@ -5549,6 +5587,24 @@ namespace video {
         break;
       }
       ++loop_stats.encoded;
+
+      // Too coarse a quantiser for too long, or bits to spare: the encoder is rebuilt
+      // at another size, the same way it is for a bitrate it cannot take live.
+      const auto windows_before = resolution_scaler.last_window().number;
+      // What the bitrate allows a frame on average: the scaler reads the quantiser against it.
+      const auto frame_budget_bytes = static_cast<std::size_t>(std::max(config.bitrate, 1)) * 125 / static_cast<std::size_t>(std::max(config.framerate, 1));
+      const auto resize = resolution_scaler.on_frame(std::chrono::steady_clock::now(), session->last_frame_qp, session->last_frame_key,
+                                                     session->last_frame_bytes, frame_budget_bytes);
+      if (const auto measured = resolution_scaler.last_window(); measured.number != windows_before && measured.number % 5 == 0) {
+        BOOST_LOG(debug) << "Adaptive resolution: average quantiser "sv << measured.average_qp << " over "sv << measured.frames
+                         << " frames using "sv << measured.budget_used_percent << " % of their budget, at "sv << resolution_scaler.percent() << " %"sv;
+      }
+      if (auto percent = resize) {
+        BOOST_LOG(info) << "Encoded size changes to "sv << scaling::scaled_dimension(config.width, *percent) << 'x'
+                        << scaling::scaled_dimension(config.height, *percent) << " ("sv << *percent
+                        << " % of the client's "sv << config.width << 'x' << config.height << ')';
+        break;
+      }
 
       // A dropped submission leaves a hole in the wire frameIndex sequence, which
       // the client reads as loss. Reusing the index instead is NOT safe: several
@@ -6036,8 +6092,8 @@ namespace video {
               }
             }
             if (latest_bitrate) {
+              // As in the async path: the event is the encoder bitrate only.
               ctx->config.bitrate = *latest_bitrate;
-              ctx->config.client_requested_bitrate = *latest_bitrate;
               if (pos->session->set_bitrate(*latest_bitrate)) {
                 BOOST_LOG(info) << "Applied runtime bitrate "sv << *latest_bitrate << " kbps (live, sync)"sv;
               } else {
@@ -6455,6 +6511,19 @@ namespace video {
     std::optional<hdr_info_raw_t> last_hdr_info;
     rtx_hdr_metadata_refresh_state_t rtx_hdr_metadata_refresh;
 
+    // Encoders that report their quantiser on the H.264/HEVC scale and are rebuilt
+    // here rather than through a vendor fallback path.
+    scaling::scaler_t resolution_scaler;
+    const bool scalable_encoder = chosen_encoder && (chosen_encoder->name == "nvenc"sv || chosen_encoder->name == "software"sv);
+    resolution_scaler.reset(
+      config.adaptive_resolution && scalable_encoder && (config.videoFormat == 0 || config.videoFormat == 1),
+      scaling::default_thresholds,
+      config.height
+    );
+    if (resolution_scaler.enabled()) {
+      BOOST_LOG(info) << "Adaptive resolution: the encoded size may go below "sv << config.width << 'x' << config.height << " when the stream is short of bits"sv;
+    }
+
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
 #if defined(_WIN32) || (defined(__linux__) && defined(SUNSHINE_BUILD_CUDA))
     int consecutive_encoder_initialization_failures = 0;
@@ -6639,7 +6708,8 @@ namespace video {
         initialization_deadline,
         initialization_cancelled,
         last_hdr_info,
-        rtx_hdr_metadata_refresh
+        rtx_hdr_metadata_refresh,
+        resolution_scaler
       );
       if (encode_result == encode_run_result_e::native_nvenc_identity_failed) {
         // No replacement encoder may resume this client decoder after identity

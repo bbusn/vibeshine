@@ -2832,6 +2832,254 @@ These settings are host-wide and are not application runtime overrides.
     </tr>
 </table>
 
+### host_adaptive_fec
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            For ordinary H.264, HEVC and AV1 streams, lets the share of parity packets follow the loss the client
+            reports instead of staying at [fec_percentage](#fec_percentage). A session starts at the configured
+            value. While the client reports no loss it drifts down to 10%, which saves bandwidth on large frames;
+            when loss is reported it rises at once to one and a half times the measured loss plus five points, up
+            to 50%, and returns once the loss has stopped for 20 seconds. A configured value below 10 or above 50
+            becomes the lower or upper bound itself.
+            <br><br>
+            Small frames normally get the minimum number of parity packets the client asked for, two for
+            Moonlight, which doubles or triples what a frame of one or two packets puts on the wire. Once the
+            percentage is at its floor and no block has needed recovery for 20 seconds, they get one; the first
+            reported loss restores the client's minimum.
+            <br><br>
+            Loss reports (<code>SS_FRAME_FEC_STATUS</code>) come from Moonlight clients that announce them
+            (<code>ML_FF_FEC_STATUS</code> in <code>x-ml-general.featureFlags</code>). For a client that does not,
+            silence proves nothing and the configured percentage and the client's minimum stay fixed. The encoder
+            bitrate does not change, so the stream uses less than its budget on a clean link and somewhat more on
+            a lossy one.
+            PyroWave streams are unaffected. Changes are logged at info level.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}true@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            host_adaptive_fec = false
+            @endcode</td>
+    </tr>
+</table>
+
+### video_short_packets
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sends video frames that fit in one packet without the zero padding that otherwise fills the packet, and
+            their parity packets likewise. On a mostly static desktop nearly every frame is such a frame, so this
+            removes most of the video traffic of an idle stream. Moonlight restores the padding before it uses
+            parity, so nothing is lost. Disable it only for a client that mishandles packets shorter than the
+            negotiated size. Encrypted video and PyroWave streams always use full-size packets.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}true@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            video_short_packets = false
+            @endcode</td>
+    </tr>
+</table>
+
+### video_key_frame_spacing
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Holds a client's request for a key frame until the previous key frame can have arrived: the time the
+            stream's bitrate needs to carry it, plus one round trip. A client that cannot use reference frame
+            invalidation asks for a key frame after every loss, and again for each further loss while it waits; on
+            a narrow link those requests otherwise queue key frames faster than the link delivers them and none
+            gets through. A request is never dropped, and never held for more than one second. Disable it to
+            encode a key frame for every request immediately.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}true@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            video_key_frame_spacing = false
+            @endcode</td>
+    </tr>
+</table>
+
+### video_equal_packets
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Divides each frame evenly over its packets instead of filling the last one with zeros, and sizes the
+            parity packets to match. The protocol cuts a frame into packets of the negotiated size; at a high
+            frame rate and a modest bitrate a frame is a few packets, the padding of the last one and the full-size
+            parity packets are a large share of what crosses the link (about a tenth at 3 Mbps and 90 FPS, far
+            more on a mostly still desktop). It costs nothing in quality or latency and works on encrypted
+            streams. Only used for a client that announces, with bit 0x2 of the `streamOptions` argument of its
+            launch request, that it gives a packet rebuilt from parity the length of its block; other clients
+            receive the classic layout.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}true@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            video_equal_packets = false
+            @endcode</td>
+    </tr>
+</table>
+
+### video_loss_protection
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Makes [host_adaptive_fec](#host_adaptive_fec) keep what a lossy link has shown it needs. The parity
+            percentage follows the average loss, which is not what loses frames: a frame of a dozen packets with
+            two parity packets is lost whenever three of them go missing together, and on a link losing a few
+            percent that happens many times a minute.<br>
+            <ul>
+                <li>When the client reports a block it had to give up, or one rebuilt with its last parity
+                    packet, every block gets as many parity packets as that block needed (at most 6, and at most
+                    half of the block's data packets). The request stands for a minute after the last block that
+                    needed it and is then withdrawn one packet every twenty seconds.</li>
+                <li>The wait before the parity minimum is relaxed to one packet doubles, from twenty seconds up
+                    to ten minutes, each time a packet is lost within five minutes of a relaxation. A request
+                    for a reference invalidation or a key frame counts as a loss: a frame none of whose packets
+                    arrived has no other trace.</li>
+                <li>Once a minute while the client reports loss, the log says how many blocks were rebuilt and
+                    abandoned and how many frames in a row were invalidated.</li>
+            </ul>
+            On a link without loss nothing changes. In a closed-loop model at 60 FPS
+            (`tools/tests/loss_protection_checks.cpp`, assumed loss patterns, not a measured link): with 3 % of
+            the packets lost at random, frames of about five packets were lost 3.9 times a minute without the
+            option and 0.5 times with it, for parity growing from 37 % to 50 % of the data; frames of seventeen packets or more are already covered by the percentage. No parity rule carries a
+            frame through a silence of the link of 3 ms or more, which takes the frame and its parity together.
+            Sending the parity of small frames a few milliseconds after them would (it is written,
+            <code>parity_trail_t</code>, and switched off in <code>src/stream.cpp</code>): the model favours it,
+            the laboratory sessions in which it engaged did not.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}true@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            video_loss_protection = false
+            @endcode</td>
+    </tr>
+</table>
+
+### video_quality_cap
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            A floor under the encoder's quantiser: 0 none, 1 light, 2 medium, 3 strong (H.264 20, 23, 26;
+            HEVC 21, 24, 27). A constant-bitrate encoder given more bits than the content needs spends them on
+            detail nobody sees; with a floor those bits are not sent. Easy content (a desktop, a menu, a slow
+            scene) then uses a fraction of the bitrate, and demanding content, which never reaches the floor, is
+            unchanged. Stronger levels save more and soften fine detail. A client may ask for a level in bits 4
+            and 5 of `streamOptions`; the stronger of the two applies. NVENC and the software encoders.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}0@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            video_quality_cap = 2
+            @endcode</td>
+    </tr>
+</table>
+
+### video_adaptive_resolution
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Lets the encoder work below the client's size while the stream is short of bits. The average
+            quantiser is the witness: above 40 for two seconds the encoded size goes down one step (75 %, 60 %,
+            50 % of each dimension, never under 480 lines), below 30 it comes back up, more slowly and slower
+            still after a step up that did not hold. The client's own size, and the frame of reference of its
+            pointer, never change: its decoder stretches the picture. Each change costs a key frame and an
+            encoder rebuild. Only used for a client that announces it follows such changes (bit 0x1 of
+            `streamOptions`), with NVENC or the software encoder, in H.264 or HEVC.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}true@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            video_adaptive_resolution = false
+            @endcode</td>
+    </tr>
+</table>
+
+### nvenc_reference_frames
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Earlier frames each H.264/HEVC frame may predict from, 1 to 4. One is the fastest. More lets the
+            encoder find a better match further back (text scrolled back into view, a camera that returns) for a
+            few percent fewer bits at equal quality, mostly on desktop content, and a slower encode. The
+            reference buffer kept for reference frame invalidation is unaffected.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}1@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            nvenc_reference_frames = 4
+            @endcode</td>
+    </tr>
+</table>
+
+### Runtime bitrate
+
+A paired client can change the bitrate of its running stream, either with `GET /bitrate?bitrate=<kbps>` on the
+HTTPS port or, when `serverinfo` reports `RuntimeBitrateControl`, with control message `0x5580` carrying a
+little-endian 32-bit value in kbps on the stream's own control channel. The control channel keeps working when the
+video path is congested, which is when an adaptive client needs it. For a client that configured a total bitrate
+when it connected, the value is again a total: parity, audio and packet overhead are deducted exactly as they were
+at connection time, so the same number means the same encoder bitrate before and during a stream. NVENC applies
+both decreases and increases without an IDR frame.
+
 ## Config Files
 
 ### file_apps
@@ -4133,6 +4381,36 @@ directly to the NVIDIA Video Codec SDK and is preferred during automatic probing
         <td>Example</td>
         <td colspan="2">@code{}
             nvenc_h264_cavlc = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### nvenc_hevc_rfi_reach
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Sizes the HEVC reference buffer by time instead of a fixed five frames when the client leaves the size
+            to the host. After a lost frame the client asks the encoder to continue from an older frame it still
+            has; the request takes a network round trip to arrive, and once the frames encoded meanwhile no longer
+            fit in the buffer the encoder must send a full IDR frame instead. Five frames cover about 83 ms at
+            60 fps but only 55 ms at 90 fps and 42 ms at 120 fps. With this option the buffer holds 8 frames at
+            90 fps and 10 at 120 fps, within what a decoder of the stream's HEVC level provides, and stays at five
+            up to 60 fps and at 4K. Disable it if a client's decoder mishandles the larger buffer.
+            @note{This option only applies when using HEVC format with the NVENC [encoder](#encoder).}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            nvenc_hevc_rfi_reach = disabled
             @endcode</td>
     </tr>
 </table>

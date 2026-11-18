@@ -1,0 +1,1 @@
+@{ports=@(Get-NetTCPConnection -State Listen | Where-Object LocalPort -ge 47984 | Where-Object LocalPort -le 48010 | Select-Object LocalAddress,LocalPort,OwningProcess);http=(& curl.exe --silent --max-time 3 --noproxy '*' 'http://127.0.0.1:47989/serverinfo?uniqueid=0123456789ABCDEF');code=$LASTEXITCODE} | ConvertTo-Json -Compress -Depth 3

@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -53,6 +54,27 @@ namespace stream {
 
   struct session_t;
 
+  /**
+   * @brief Video encoder bitrate that keeps an ordinary stream inside a total budget.
+   *
+   * The budget a client configures covers everything on the wire. Parity is
+   * carved out of it first, then audio (at most a fifth of what remains) and
+   * 500 kbps of packet overhead and control traffic (at most a tenth), so that
+   * a small budget is never reduced to nearly nothing.
+   *
+   * @param budget_kbps Total stream budget.
+   * @param fec_percentage Configured parity percentage; above 80 it is not deducted.
+   * @param audio_kbps Bitrate reserved for the negotiated audio stream.
+   */
+  constexpr int encoder_bitrate_for_budget(std::int64_t budget_kbps, int fec_percentage, int audio_kbps) {
+    if (fec_percentage <= 80) {
+      budget_kbps = budget_kbps * (100 - fec_percentage) / 100;
+    }
+    budget_kbps -= std::min<std::int64_t>(audio_kbps, budget_kbps / 5);
+    budget_kbps -= std::min<std::int64_t>(500, budget_kbps / 10);
+    return static_cast<int>(budget_kbps);
+  }
+
   struct config_t {
     audio::config_t audio;
     video::config_t monitor;
@@ -60,6 +82,10 @@ namespace stream {
     int packetsize;
     int minRequiredFecPackets;
     int mlFeatureFlags;
+    // The streamOptions of the client's launch request: 0x1 follows changes of the
+    // encoded size, 0x2 accepts data and parity packets shorter than the negotiated
+    // size when a whole block shares that size, 0x30 the quality cap it asks for.
+    std::uint32_t clientStreamOptions = 0;
     int controlProtocolType;
     int audioQosType;
     int videoQosType;
@@ -76,6 +102,12 @@ namespace stream {
     std::string frame_generation_provider;
     std::optional<int> lossless_scaling_target_fps;
     std::optional<int> lossless_scaling_rtss_limit;
+
+    /// True when the client configured a total budget and the encoder bitrate was
+    /// derived from it; runtime bitrate changes then name a budget as well.
+    bool bitrateIsBudget = false;
+    /// Audio bitrate deducted from that budget.
+    int audioBudgetKbps = 0;
   };
 
   namespace session {

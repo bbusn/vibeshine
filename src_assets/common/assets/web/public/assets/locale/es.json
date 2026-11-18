@@ -1165,7 +1165,10 @@
     "status_all": "Todos los clientes",
     "status_connected": "Conectado",
     "status_label": "Estado",
-    "status_offline": "Sin conexión"
+    "status_offline": "Sin conexión",
+    "allow_clipboard_read": "Copiar texto al cliente",
+    "allow_file_download": "Descarga de archivos",
+    "allow_file_upload": "Envío de archivos a este PC"
   },
   "host": {
     "title": "Sistema host",

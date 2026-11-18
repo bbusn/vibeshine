@@ -9,6 +9,7 @@
 #include "framegen_policy.h"
 #include "hdr_stream_policy.h"
 #include "remote_session.h"
+#include "client_permissions.h"
 
 #include <array>
 #include <atomic>
@@ -72,6 +73,8 @@ namespace rtsp_stream {
     bool host_audio;
     std::string unique_id;
     std::string client_uuid;
+    std::string microphone_token;
+    uint32_t client_permission=client_permissions::default_client;
     std::string client_name;
     std::string audio_codec_offered;  ///< Dolby codec offered during DESCRIBE, or empty when using Opus.
     std::string device_name;
@@ -112,6 +115,9 @@ namespace rtsp_stream {
     // Moonlight's VRR request passed its launch-time VSync, display-refresh,
     // and adaptive-headroom checks. The renderer may still fall back later.
     bool client_vrr_requested = false;
+    // What the client said it can do for this stream beyond the protocol, as bits of
+    // its launch request's streamOptions: 0x1 follows changes of the encoded size.
+    std::uint32_t client_stream_options = 0;
     bool requested_resolution_only = false;
     std::string virtual_display_catalog_error;
     bool client_display_mode_override;

@@ -101,6 +101,9 @@ namespace stream::broadcast_runtime {
     std::reference_wrapper<std::atomic<int>> pacing_bitrate_kbps;
     safe::mail_raw_t::event_t<bool> idr_events;
     safe::mail_raw_t::event_t<int> bitrate_events;
+    /// Encoder bitrate for a requested bitrate, when the session negotiated a total
+    /// budget rather than an encoder bitrate. Empty means the request is the encoder bitrate.
+    std::function<int(int)> encoder_bitrate {};
   };
 
   using sessions_t = std::span<session_control_t>;

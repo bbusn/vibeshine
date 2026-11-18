@@ -19,6 +19,9 @@ export type ClientVirtualDisplayLayout =
 export interface ClientDeviceDraft {
   name: string;
   allowSleep: boolean;
+  allowClipboardRead?: boolean;
+  allowFileDownload?: boolean;
+  allowFileUpload?: boolean;
   enabled: boolean;
   displayMode: string;
   displayOverrideEnabled: boolean;
@@ -395,6 +398,27 @@ function applyDisplaySelection(selection: ClientDisplaySelection): void {
         </div>
       </div>
       <div class="vs-settings-group">
+        <SettingRow class="client-setting-row--switch" :label="t('clients.allow_clipboard_read', 'Copy text to client')" :control-id="`${controlIdPrefix}-allow-copy`">
+          <label class="vs-switch">
+            <input :id="`${controlIdPrefix}-allow-copy`" v-model="draft.allowClipboardRead" type="checkbox" :disabled="busy" />
+            <span class="vs-switch__track" aria-hidden="true" />
+            <span class="vs-sr-only">{{ t('clients.allow_clipboard_read', 'Copy text to client') }}</span>
+          </label>
+        </SettingRow>
+        <SettingRow class="client-setting-row--switch" :label="t('clients.allow_file_download', 'File downloads')" :control-id="`${controlIdPrefix}-allow-files`">
+          <label class="vs-switch">
+            <input :id="`${controlIdPrefix}-allow-files`" v-model="draft.allowFileDownload" type="checkbox" :disabled="busy" />
+            <span class="vs-switch__track" aria-hidden="true" />
+            <span class="vs-sr-only">{{ t('clients.allow_file_download', 'File downloads') }}</span>
+          </label>
+        </SettingRow>
+        <SettingRow class="client-setting-row--switch" :label="t('clients.allow_file_upload', 'Files sent to this PC')" :control-id="`${controlIdPrefix}-allow-uploads`">
+          <label class="vs-switch">
+            <input :id="`${controlIdPrefix}-allow-uploads`" v-model="draft.allowFileUpload" type="checkbox" :disabled="busy" />
+            <span class="vs-switch__track" aria-hidden="true" />
+            <span class="vs-sr-only">{{ t('clients.allow_file_upload', 'Files sent to this PC') }}</span>
+          </label>
+        </SettingRow>
         <SettingRow
           class="client-setting-row--switch"
           :label="t('ui.devices.editor.allow_sleep')"

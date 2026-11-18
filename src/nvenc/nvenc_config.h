@@ -82,6 +82,15 @@ namespace nvenc {
 
     // Add filler data to encoded frames to stay at target bitrate, mainly for testing
     bool insert_filler_data = false;
+
+    // Size the HEVC reference buffer by time rather than by a fixed frame count, so reference
+    // frame invalidation reaches as far back at 90 or 120 fps as it does at 60
+    bool hevc_rfi_reach = true;
+
+    // Frames each H.264/HEVC frame may predict from. One is the fastest; more lets the
+    // encoder find a better match further back (text that scrolls back, a view that
+    // returns) for a few percent fewer bits and a slower encode
+    int reference_frames = 1;
   };
 
 }  // namespace nvenc

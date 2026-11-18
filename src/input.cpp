@@ -24,6 +24,7 @@ extern "C" {
 #include "config.h"
 #include "globals.h"
 #include "input.h"
+#include "client_permissions.h"
 #include "input_geometry_policy.h"
 #include "input_scroll_policy.h"
 #include "input_validation_policy.h"
@@ -218,6 +219,7 @@ namespace input {
   }
 
   struct input_t {
+    std::atomic<uint32_t> permissions {client_permissions::default_client};
     enum shortkey_e {
       CTRL = 0x1,  ///< Control key
       ALT = 0x2,  ///< Alt key
@@ -2106,6 +2108,10 @@ namespace input {
    * @param input The input context pointer.
    * @param input_data The input message.
    */
+  void set_client_permissions(const std::shared_ptr<input_t> &input,uint32_t mask) {
+    input->permissions.store(mask,std::memory_order_release);
+  }
+
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data) {
     bool schedule_input_task = false;
     const auto validation_result = validation::validate_packet(input_data);
@@ -2136,6 +2142,20 @@ namespace input {
       return;
     }
 
+    uint32_t required=0;
+    switch(validation_result.magic) {
+      case MOUSE_MOVE_REL_MAGIC_GEN5: case MOUSE_MOVE_ABS_MAGIC:
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5: case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
+      case SCROLL_MAGIC_GEN5: case SS_HSCROLL_MAGIC: required=client_permissions::mouse;break;
+      case KEY_DOWN_EVENT_MAGIC: case KEY_UP_EVENT_MAGIC: case UTF8_TEXT_EVENT_MAGIC: required=client_permissions::keyboard;break;
+      case SS_TOUCH_MAGIC: required=client_permissions::touch;break;
+      case SS_PEN_MAGIC: required=client_permissions::pen;break;
+      case MULTI_CONTROLLER_MAGIC_GEN5: case SS_CONTROLLER_ARRIVAL_MAGIC:
+      case SS_CONTROLLER_TOUCH_MAGIC: case SS_CONTROLLER_MOTION_MAGIC: case SS_CONTROLLER_BATTERY_MAGIC:
+      case SS_STEAM_CONTROLLER_ATTRIBUTES_MAGIC: case controller_speaker_pcm::binding_magic: required=client_permissions::controller;break;
+      default:return;
+    }
+    if(!client_permissions::any(input->permissions.load(std::memory_order_acquire),required)) return;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (input->input_closed) {

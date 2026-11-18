@@ -66,6 +66,12 @@ namespace video {
     int enableIntraRefresh;  // 0 - disabled, 1 - enabled
 
     int encodingFramerate = 0;  // Requested display framerate
+    // The client follows changes of the encoded size (its decoder stretches what it
+    // receives to the negotiated size) and the host is set to use that when the
+    // stream is short of bits. width and height stay the negotiated size throughout.
+    bool adaptive_resolution = false;
+    // Level of the quantiser floor for this session (video_quality_cap.h), 0 for none.
+    int quality_cap = 0;
     bool input_only = false;
     // Capture selection is session-local; normal game clients share a producer.
     // Exact remote outputs bypass mutable process-wide output selection.
@@ -305,6 +311,13 @@ namespace video {
     virtual bool set_bitrate(int bitrate_kbps) {
       return false;
     }
+
+    /// Average quantiser of the frame the last encode produced; negative when the encoder does not report one.
+    int last_frame_qp = -1;
+    /// Whether that frame was a key frame.
+    bool last_frame_key = false;
+    /// Its encoded size in bytes.
+    std::size_t last_frame_bytes = 0;
 
     /**
      * @brief Replace static HDR mastering metadata used for subsequent encoded frames.

@@ -213,6 +213,8 @@ namespace rtsp_stream {
     snapshot->control_connect_data = source.control_connect_data;
     snapshot->unique_id = source.unique_id;
     snapshot->client_uuid = source.client_uuid;
+    snapshot->microphone_token = source.microphone_token;
+    snapshot->client_permission = source.client_permission;
     snapshot->client_name = source.client_name;
     snapshot->guide_button = source.guide_button;
     snapshot->secondary_game_client = source.secondary_game_client;
@@ -223,6 +225,7 @@ namespace rtsp_stream {
     snapshot->prefer_sdr_10bit = source.prefer_sdr_10bit;
     snapshot->force_sdr = source.force_sdr;
     snapshot->client_vrr_requested = source.client_vrr_requested;
+    snapshot->client_stream_options = source.client_stream_options;
     snapshot->virtual_display = source.virtual_display;
     snapshot->normal_vdd_identity_token = source.normal_vdd_identity_token;
     snapshot->normal_vdd_owner_uuid = source.normal_vdd_owner_uuid;
@@ -2063,6 +2066,10 @@ namespace rtsp_stream {
       config.monitor.chromaSamplingType = (int) util::from_view(args.at("x-ss-video[0].chromaSamplingType"sv));
       config.monitor.enableIntraRefresh = (int) util::from_view(args.at("x-ss-video[0].intraRefresh"sv));
       config.monitor.vrr_low_latency = session->client_vrr_requested;
+      config.monitor.adaptive_resolution = (session->client_stream_options & 0x1) != 0 && config::stream.video_adaptive_resolution;
+      config.clientStreamOptions = session->client_stream_options;
+      // The stronger of what this PC is set to and what the client asked for.
+      config.monitor.quality_cap = std::max(config::stream.video_quality_cap, static_cast<int>((session->client_stream_options >> 4) & 0x3));
 
       // Validate that clientRefreshRateX100 is consistent with maxFPS.
       // Some clients send a stale or incorrect clientRefreshRateX100 (e.g. 6000 = 60fps)
@@ -2265,14 +2272,6 @@ namespace rtsp_stream {
       // UI can show it alongside the post-adjustment encoder bitrate.
       config.monitor.client_requested_bitrate = static_cast<int>(configuredBitrateKbps);
 
-      // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
-      // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
-      // PyroWave only adds parity to its few critical packets (see stream.cpp), so it
-      // reserves its baseline parity and packet overhead in the per-frame budget.
-      if (config::stream.fec_percentage <= 80 && !pyrowave_session) {
-        configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
-      }
-
       // Account for the selected audio codec's bitrate without changing the Opus calculation.
       int audioBitrateAdjustment {};
       if (config.audio.use_ac3 || config.audio.use_eac3) {
@@ -2284,15 +2283,25 @@ namespace rtsp_stream {
       } else {
         audioBitrateAdjustment = (config.audio.flags[audio::config_t::HIGH_QUALITY] ? 256 : 96) * config.audio.channels;
       }
-      // Audio adds two parity packets for every four data packets. Include
-      // that fixed 50% FEC cost inside PyroWave's total wire budget too.
-      if (pyrowave_session) audioBitrateAdjustment = (audioBitrateAdjustment * 3 + 1) / 2;
-      configuredBitrateKbps -= pyrowave_session ? audioBitrateAdjustment :
-                                                   std::min((std::int64_t) audioBitrateAdjustment, configuredBitrateKbps / 5);
 
-      // Reduce it by another 500Kbps to account for A/V packet overhead and control data
-      // traffic (capped at 10% reduction).
-      configuredBitrateKbps -= pyrowave_session ? 500 : std::min((std::int64_t) 500, configuredBitrateKbps / 10);
+      if (pyrowave_session) {
+        // PyroWave only adds parity to its few critical packets (see stream.cpp), so it
+        // reserves its baseline parity and packet overhead in the per-frame budget.
+        // Audio adds two parity packets for every four data packets. Include
+        // that fixed 50% FEC cost inside PyroWave's total wire budget too.
+        audioBitrateAdjustment = (audioBitrateAdjustment * 3 + 1) / 2;
+        configuredBitrateKbps -= audioBitrateAdjustment;
+
+        // Reduce it by another 500Kbps to account for A/V packet overhead and control data
+        // traffic.
+        configuredBitrateKbps -= 500;
+      } else {
+        // Keep video, its FEC shards, audio and packet overhead inside the user's selected
+        // bitrate. Runtime bitrate changes reapply the same rule (see stream.cpp).
+        configuredBitrateKbps = stream::encoder_bitrate_for_budget(configuredBitrateKbps, config::stream.fec_percentage, audioBitrateAdjustment);
+        config.bitrateIsBudget = true;
+        config.audioBudgetKbps = audioBitrateAdjustment;
+      }
       if (pyrowave_session && configuredBitrateKbps <= 0) {
         BOOST_LOG(warning) << "PyroWave bandwidth budget cannot accommodate audio and control overhead";
         respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});

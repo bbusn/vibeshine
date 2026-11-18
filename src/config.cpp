@@ -989,6 +989,13 @@ namespace config {
     64,  // video_max_batch_size_kb
     false,  // pacing_batch_demand_limit (experimental demand-based pacing and batch sizing; default off)
     false,  // host_adaptive_pacing (experimental loss-responsive packet spacing; default off)
+    true,  // host_adaptive_fec (parity follows client-reported loss)
+    true,  // video_short_packets (single-packet frames sent without zero padding)
+    true,  // video_key_frame_spacing (key frames cross the link one at a time)
+    true,  // video_adaptive_resolution (fewer pixels when the stream is short of bits, for clients that follow)
+    true,  // video_equal_packets (no zero padding at the end of each frame, for clients that follow)
+    true,  // video_loss_protection (parity that follows what a lossy link has shown it needs)
+    0,  // video_quality_cap (no quantiser floor unless a client asks for one)
     20,  // pyrowave_critical_fec_percentage
 
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
@@ -1730,6 +1737,8 @@ namespace config {
     generic_f(vars, "nvenc_split_encode", video.nv.split_encode_mode, nv::split_encode_mode_from_view);
     generic_f(vars, "nvenc_twopass", video.nv.two_pass, nv::twopass_from_view);
     bool_f(vars, "nvenc_h264_cavlc", video.nv.h264_cavlc);
+    bool_f(vars, "nvenc_hevc_rfi_reach", video.nv.hevc_rfi_reach);
+    int_between_f(vars, "nvenc_reference_frames", video.nv.reference_frames, {1, 4});
     bool_f(vars, "nvenc_realtime_hags", video.nv_realtime_hags);
     bool_f(vars, "nvenc_opengl_vulkan_on_dxgi", video.nv_opengl_vulkan_on_dxgi);
     bool_f(vars, "nvenc_latency_over_power", video.nv_sunshine_high_power_mode);
@@ -2138,6 +2147,13 @@ namespace config {
     int_between_f(vars, "video_max_batch_size_kb", stream.video_max_batch_size_kb, {0, 64});
     bool_f(vars, "pacing_batch_demand_limit", stream.pacing_batch_demand_limit);
     bool_f(vars, "host_adaptive_pacing", stream.host_adaptive_pacing);
+    bool_f(vars, "host_adaptive_fec", stream.host_adaptive_fec);
+    bool_f(vars, "video_short_packets", stream.video_short_packets);
+    bool_f(vars, "video_key_frame_spacing", stream.video_key_frame_spacing);
+    bool_f(vars, "video_adaptive_resolution", stream.video_adaptive_resolution);
+    bool_f(vars, "video_equal_packets", stream.video_equal_packets);
+    bool_f(vars, "video_loss_protection", stream.video_loss_protection);
+    int_between_f(vars, "video_quality_cap", stream.video_quality_cap, {0, 3});
     if (stream.video_max_batch_size_kb == 0) {
       stream.video_max_batch_size_kb = 64;
     } else if (stream.video_max_batch_size_kb != 16 && stream.video_max_batch_size_kb != 32 && stream.video_max_batch_size_kb != 64) {
@@ -2702,6 +2718,14 @@ namespace config {
         "video_max_batch_size_kb",
         "pacing_batch_demand_limit",
         "host_adaptive_pacing",
+        "host_adaptive_fec",
+        "video_short_packets",
+        "video_key_frame_spacing",
+        "video_adaptive_resolution",
+        "video_equal_packets",
+        "video_loss_protection",
+        "video_quality_cap",
+        "nvenc_reference_frames",
         "pyrowave_critical_fec_percentage",
         "qp",
         "min_threads",
@@ -2728,6 +2752,7 @@ namespace config {
         "nvenc_latency_over_power",
         "nvenc_opengl_vulkan_on_dxgi",
         "nvenc_h264_cavlc",
+        "nvenc_hevc_rfi_reach",
         "qsv_preset",
         "qsv_coder",
         "qsv_slow_hevc",

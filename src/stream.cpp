@@ -49,6 +49,7 @@ extern "C" {
 #include "host_stats.h"
 #include "haptics_gain.h"
 #include "input.h"
+#include "microphone.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
@@ -74,6 +75,9 @@ extern "C" {
 #include "uuid.h"
 #include "video_send.h"
 #include "video_adaptive_pacing.h"
+#include "video_idr_spacing.h"
+#include "video_packet_layout.h"
+#include "video_fec_adaptive.h"
 #include "video_fec_status.h"
 #include "video_pacing_policy.h"
 #include "webrtc_stream.h"
@@ -633,6 +637,9 @@ namespace stream {
   };
 
   struct session_t {
+    std::string microphone_token;
+    std::shared_ptr<microphone::session> microphone_session;
+    uint32_t client_permission=client_permissions::default_client;
     std::shared_ptr<void> display_power_guard;
     std::shared_ptr<void> audio_context_guard;
     std::shared_ptr<void> normal_display_capture;
@@ -687,6 +694,24 @@ namespace stream {
       pacing::adaptive_pacing_t adaptive_pacing;
       // Control thread only: validates and de-duplicates client FEC block reports.
       pacing::fec_report_tracker_t fec_reports;
+
+      // Parity for ordinary video (host_adaptive_fec). The control thread owns the
+      // controller and publishes its answer here for the sender to read per frame.
+      pacing::adaptive_fec_t adaptive_fec;
+      std::atomic<int> fec_percentage {0};
+      /// Parity packets per block recent losses asked for, and whether the link
+      /// lost a packet recently (video_loss_protection). Zero and false without it.
+      std::atomic<int> fec_wanted_parity {0};
+      std::atomic<bool> link_lossy {false};
+      /// When the control thread last summarised the client's loss reports.
+      std::chrono::steady_clock::time_point loss_summary_at {};
+      /// Parity packets every block gets at least; below zero until published.
+      std::atomic<int> fec_min_parity {-1};
+
+      // Key frame requests (video_key_frame_spacing). The control thread takes
+      // them, the sender reports each key frame that left, and whichever of the
+      // two runs first releases a held request.
+      pacing::idr_spacing_t idr_spacing;
 
       std::unique_ptr<platf::deinit_t> qos;
     } video;
@@ -839,6 +864,23 @@ namespace stream {
 
   static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
 
+  /**
+   * @brief How a runtime bitrate request maps to this session's encoder bitrate.
+   *
+   * A session negotiated from a total budget keeps that meaning at runtime, so
+   * the same number gives the same encoder bitrate before and after connecting.
+   * PyroWave and clients that negotiated an encoder bitrate directly are left
+   * as they were (an empty function).
+   */
+  static std::function<int(int)> runtime_encoder_bitrate(const session_t &session) {
+    if (!session.config.bitrateIsBudget) {
+      return {};
+    }
+    return [audio_kbps = session.config.audioBudgetKbps](int budget_kbps) {
+      return encoder_bitrate_for_budget(budget_kbps, config::stream.fec_percentage, audio_kbps);
+    };
+  }
+
   static broadcast_runtime::controls_t<broadcast_ctx_t> broadcast_controls {
     broadcast,
     [](broadcast_ctx_t &ctx, const broadcast_runtime::session_action_t &action) {
@@ -848,7 +890,8 @@ namespace stream {
       for (auto *session : *ctx.control_server._sessions) {
         if (session) {
           sessions.push_back({session->device_uuid, session->config.monitor.bitrate, session->config.monitor.client_requested_bitrate,
-                              session->video.pacing_bitrate_kbps, session->video.idr_events, session->video.bitrate_events});
+                              session->video.pacing_bitrate_kbps, session->video.idr_events, session->video.bitrate_events,
+                              runtime_encoder_bitrate(*session)});
         }
       }
       return action(sessions);
@@ -1640,6 +1683,81 @@ namespace stream {
     }
   }
 
+  /// Whether the parity of a small frame leaves after it on a link that lost a
+  /// packet recently (pacing::parity_trail_t). Off: the model says it rescues
+  /// small frames from short interruptions, but in the laboratory the sessions
+  /// in which it engaged showed fewer frames than those without, and no real
+  /// lossy link has been measured yet.
+  constexpr bool trail_small_frame_parity = false;
+
+  /// Hand the adaptive FEC controller's current answer to the video sender.
+  static void publish_adaptive_fec(session_t *session) {
+    const int percentage = session->video.adaptive_fec.percentage();
+    const int previous = session->video.fec_percentage.exchange(percentage, std::memory_order_relaxed);
+    if (percentage != previous) {
+      BOOST_LOG(info) << "Adaptive video FEC: "sv << previous << "% -> "sv << percentage << '%';
+    }
+    const int min_parity = session->video.adaptive_fec.min_parity(std::max(session->config.minRequiredFecPackets, 0));
+    const int previous_min_parity = session->video.fec_min_parity.exchange(min_parity, std::memory_order_relaxed);
+    if (min_parity != previous_min_parity && previous_min_parity >= 0) {
+      BOOST_LOG(info) << "Adaptive video FEC: at least "sv << min_parity << " parity packet(s) per block, was "sv << previous_min_parity;
+    }
+    const int wanted_parity = session->video.adaptive_fec.wanted_parity();
+    const int previous_wanted_parity = session->video.fec_wanted_parity.exchange(wanted_parity, std::memory_order_relaxed);
+    if (wanted_parity != previous_wanted_parity) {
+      BOOST_LOG(info) << "Video loss protection: up to "sv << wanted_parity << " parity packet(s) per block where a frame is large enough, was "sv << previous_wanted_parity;
+    }
+    const bool lossy = session->video.adaptive_fec.lossy();
+    if (session->video.link_lossy.exchange(lossy, std::memory_order_relaxed) != lossy) {
+      if (lossy) {
+        BOOST_LOG(info) << "Video loss protection: the link lost a packet, parity stays at the client's minimum or above"sv
+                        << (trail_small_frame_parity ? " and follows small frames by a few milliseconds"sv : ""sv);
+      } else {
+        BOOST_LOG(info) << "Video loss protection: the link stayed clean for "sv << session->video.adaptive_fec.quiet_wait().count() << " s"sv;
+      }
+    }
+  }
+
+  /// Tell the adaptive FEC controller that the client could not decode `frames` frames.
+  static void note_undecodable_frames(session_t *session, std::uint32_t frames) {
+    if (session->video.adaptive_fec.on_frame_lost(std::chrono::steady_clock::now(), frames)) {
+      publish_adaptive_fec(session);
+    }
+  }
+
+  /**
+   * @brief Advance the adaptive FEC controller from the control loop.
+   * @note Runs on the control thread, which also receives the FEC reports.
+   */
+  static void tick_adaptive_fec(session_t *session, std::chrono::steady_clock::time_point now) {
+    if (!session->video.adaptive_fec.enabled()) {
+      return;
+    }
+    if (session->video.adaptive_fec.tick(now, session->stats.packets_sent.load(std::memory_order_relaxed))) {
+      publish_adaptive_fec(session);
+    }
+    // One line a minute while the client reports loss: what a lossy session
+    // looked like can then be read from the log afterwards.
+    if (session->video.loss_summary_at == std::chrono::steady_clock::time_point {}) {
+      session->video.loss_summary_at = now;
+    } else if (now - session->video.loss_summary_at >= 60s) {
+      session->video.loss_summary_at = now;
+      const auto counts = session->video.adaptive_fec.take_counts();
+      if (counts.any()) {
+        BOOST_LOG(info) << "Video loss in the last minute: "sv << counts.repaired << " block(s) rebuilt from parity, "sv
+                        << counts.abandoned << " abandoned, "sv << counts.undecodable << " request(s) for a new reference or key frame"sv
+                        << " (longest run "sv << counts.longest_run << " frame(s)); parity "sv
+                        << session->video.adaptive_fec.percentage() << "%, at least "sv
+                        << session->video.fec_min_parity.load(std::memory_order_relaxed) << " packet(s) per block, up to "sv
+                        << session->video.adaptive_fec.wanted_parity() << " asked by losses"sv;
+      }
+    }
+  }
+
+  /// Message type of the fork's runtime bitrate request (client to host): a
+  /// little-endian uint32 holding the new total stream budget in kbps.
+  constexpr std::uint16_t runtime_bitrate_packet_type = 0x5580;
+
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
@@ -1653,7 +1771,7 @@ namespace stream {
     // Client to host SS_FRAME_FEC_STATUS: one report per FEC block that needed
     // recovery or was dropped. (Host to client, the same number is Set RGB LED.)
     server->map(pacing::fec_status_packet_type, [](session_t *session, const std::string_view &payload) {
-      if (!session->video.adaptive_pacing_enabled) {
+      if (!session->video.adaptive_pacing_enabled && !session->video.adaptive_fec.enabled()) {
         // Off: behave as before this type had a handler.
         BOOST_LOG(debug)
           << "type [Unknown] { "sv << util::hex(pacing::fec_status_packet_type).to_string_view() << " }"sv << std::endl
@@ -1667,11 +1785,51 @@ namespace stream {
       if (!report) {
         return;
       }
+      if (session->video.adaptive_fec.enabled()) {
+        // record() validated the payload, so it parses.
+        const auto status = pacing::parse_fec_status(payload);
+        if (status && session->video.adaptive_fec.on_report(std::chrono::steady_clock::now(), *status)) {
+          publish_adaptive_fec(session);
+        }
+      }
+      if (!session->video.adaptive_pacing_enabled) {
+        return;
+      }
       // record() accepted it, so `last_sent` is set.
       const auto framerate = std::max(session->config.monitor.framerate, 1);
       const auto period = std::chrono::nanoseconds {1'000'000'000 / framerate};
       std::lock_guard lg {session->video.adaptive_pacing_mutex};
       session->video.adaptive_pacing.on_block(report->frame, *last_sent, period, report->block);
+    });
+
+    // The same change the HTTPS /bitrate endpoint makes, requested by the stream's
+    // own client on the channel that still works when the video path is congested.
+    server->map(runtime_bitrate_packet_type, [server](session_t *session, const std::string_view &payload) {
+      const auto requested = util::packet::read_i32_le(payload, 0);
+      if (!requested || *requested <= 0 || !session->video.bitrate_events) {
+        BOOST_LOG(warning) << "Ignoring runtime bitrate request ("sv << payload.size() << " bytes)"sv;
+        return;
+      }
+      constexpr int absolute_max_bitrate_kbps = 500000;
+      int applied = std::min(*requested, absolute_max_bitrate_kbps);
+      if (config::video.max_bitrate > 0) {
+        applied = std::min(applied, config::video.max_bitrate);
+      }
+
+      // Session metadata is shared with the HTTP control path.
+      auto lg = server->_sessions.lock();
+      broadcast_runtime::session_control_t control {
+        session->device_uuid,
+        session->config.monitor.bitrate,
+        session->config.monitor.client_requested_bitrate,
+        session->video.pacing_bitrate_kbps,
+        session->video.idr_events,
+        session->video.bitrate_events,
+        runtime_encoder_bitrate(*session)
+      };
+      broadcast_runtime::set_bitrate({&control, 1}, {}, applied, {});
+      BOOST_LOG(debug) << "Runtime bitrate "sv << applied << " kbps requested over the control stream (encoder "sv
+                       << session->config.monitor.bitrate << " kbps)"sv;
     });
 
     server->map(packetTypes[IDX_START_A], [&](session_t *session, const std::string_view &payload) {
@@ -1744,7 +1902,13 @@ namespace stream {
       if (session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
         return;
       }
-      session->video.idr_events->raise(true);
+      note_undecodable_frames(session, 1);
+      const std::chrono::milliseconds rtt {session->control.peer ? session->control.peer->roundTripTime : 0};
+      if (session->video.idr_spacing.on_request(std::chrono::steady_clock::now(), rtt)) {
+        session->video.idr_events->raise(true);
+      } else {
+        BOOST_LOG(debug) << "Key frame request held: the previous key frame is still on its way"sv;
+      }
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
@@ -1774,6 +1938,7 @@ namespace stream {
       if (session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
         return;
       }
+      note_undecodable_frames(session, std::uint32_t(std::min<std::int64_t>(lastFrame - firstFrame + 1, 100000)));
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
 
@@ -2085,6 +2250,12 @@ namespace stream {
 
             // The sample period (500 ms) is longer than this loop's ENet wait.
             tick_adaptive_pacing(session, now);
+            tick_adaptive_fec(session, now);
+            // The sender releases a held key frame request sooner while frames
+            // flow; this covers a stream too quiet to send any.
+            if (session->video.idr_spacing.take_due(now)) {
+              session->video.idr_events->raise(true);
+            }
           }
 
           ++pos;
@@ -2201,6 +2372,11 @@ namespace stream {
         }
 
         (buf_elem ? ctx.audio_recv_count : ctx.video_recv_count).fetch_add(1, std::memory_order_relaxed);
+
+        if(buf_elem==1 && microphone::receive(reinterpret_cast<const uint8_t *>(buf[buf_elem].data()),bytes,
+            net::addr_to_normalized_string(peer.address()),[&](const uint8_t *data,size_t length) {
+              boost::system::error_code ignored; sock.send_to(asio::buffer(data,length),peer,0,ignored);
+            })) return;
 
         if (bytes == 4) {
           // For legacy PING packets, find the matching session by address.
@@ -2387,14 +2563,33 @@ namespace stream {
       // Critical shards receive baseline parity. Stable pictures at low cadence
       // may also protect detail, bounded by unused bitrate and FEC block capacity.
       const bool pyrowave_session = session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
-      auto fecPercentage = pyrowave_session ? 0 : config::stream.fec_percentage;
-      if (session->video.adaptive_pacing_enabled) {
+      // Fixed at the configured value unless host_adaptive_fec moves it.
+      const int session_fec_percentage = session->video.fec_percentage.load(std::memory_order_relaxed);
+      auto fecPercentage = pyrowave_session ? 0 : session_fec_percentage;
+      if (session->video.adaptive_pacing_enabled || session->video.adaptive_fec.enabled()) {
         session->stats.wire_frame_index.store(packet->frame_index(), std::memory_order_relaxed);
       }
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
       auto payload_blocksize = blocksize - sizeof(video_packet_raw_t);
+
+      // Divide the frame evenly over its packets instead of zero-filling the last
+      // one (video_packet_layout.h), for clients that give a packet rebuilt from
+      // parity the length of its block (video_equal_packets, streamOptions 0x2).
+      // Key frames keep the classic layout: Moonlight expects everything that
+      // precedes the picture in a key frame (parameter sets, and with x264 an
+      // information message of several hundred bytes) to lie in its first packet,
+      // which only a full-size first packet guarantees. They are rare; other
+      // frames start with the picture, or with a few bytes before it.
+      const bool equal_packets = config::stream.video_equal_packets && session->config.monitor.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT &&
+                                 (session->config.clientStreamOptions & 0x2) != 0 && !packet->is_idr();
+      if (equal_packets) {
+        const auto layout = packet_layout::even(sizeof(frame_header) + payload.size(), payload_blocksize);
+        payload_blocksize = layout.payload_size;
+        blocksize = static_cast<decltype(blocksize)>(payload_blocksize + sizeof(video_packet_raw_t));
+        frame_header.lastPayloadLen = static_cast<decltype(frame_header.lastPayloadLen)>(layout.last_payload);
+      }
 
       // The frame header precedes the frame in the first packet
       const std::size_t total_shards = (sizeof(frame_header) + payload.size() + payload_blocksize - 1) / payload_blocksize;
@@ -2414,9 +2609,16 @@ namespace stream {
       std::array<int, MAX_FEC_BLOCKS> fec_block_percentages {};
       std::size_t fec_blocks_needed = 0;
       // The client asks for at least 2 parity shards; PyroWave's critical block always has them.
+      // For ordinary video host_adaptive_fec may lower it while the link is clean.
+      const int published_min_parity = session->video.fec_min_parity.load(std::memory_order_relaxed);
       const std::size_t min_parity_shards = pyrowave_session ?
                                               std::max<std::size_t>(2, std::size_t(std::max(session->config.minRequiredFecPackets, 0))) :
-                                              std::size_t(std::max(session->config.minRequiredFecPackets, 0));
+                                              std::size_t(published_min_parity >= 0 ? published_min_parity : std::max(session->config.minRequiredFecPackets, 0));
+      // What recent losses asked for on top of it, block by block (video_loss_protection).
+      const std::size_t wanted_parity_shards = pyrowave_session ? 0 : std::size_t(std::max(session->video.fec_wanted_parity.load(std::memory_order_relaxed), 0));
+      const auto block_min_parity_shards = [&](std::size_t data_shards) {
+        return pacing::block_min_parity(data_shards, min_parity_shards, wanted_parity_shards);
+      };
 
       if (pyrowave_session) {
         auto plan = pyrowave::policy::plan_fec_blocks(total_shards, critical_shards, config::stream.pyrowave_critical_fec_percentage, min_parity_shards);
@@ -2505,7 +2707,7 @@ namespace stream {
         pacing_frame_packets = 0;
         for (std::size_t x = 0; x < fec_blocks_needed; ++x) {
           const auto data_shards = (fec_blocks[x].size() + blocksize - 1) / blocksize;
-          pacing_frame_packets += pacing::fec_expanded_packets(data_shards, fec_block_percentages[x], min_parity_shards);
+          pacing_frame_packets += pacing::fec_expanded_packets(data_shards, fec_block_percentages[x], block_min_parity_shards(data_shards));
         }
       }
 
@@ -2516,13 +2718,19 @@ namespace stream {
       BOOST_LOG(verbose) << "Generating "sv << fec_blocks_needed << " FEC blocks"sv;
 
       std::size_t frame_packets_accepted = 0;
+      // Padding left out of short datagrams (video_short_packets).
+      std::size_t frame_bytes_trimmed = 0;
       const auto bytes_per_packet = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
       auto account_accepted_packets = util::fail_guard([&] {
         // These counters feed session-history bitrate. Preserve actual socket
         // traffic even when only a prefix of the frame was accepted.
         session->stats.packets_sent.fetch_add(frame_packets_accepted, std::memory_order_relaxed);
-        session->stats.bytes_sent.fetch_add(frame_packets_accepted * bytes_per_packet, std::memory_order_relaxed);
+        session->stats.bytes_sent.fetch_add(frame_packets_accepted * bytes_per_packet - frame_bytes_trimmed, std::memory_order_relaxed);
       });
+
+      // Encrypted shards are authenticated at their full length, and PyroWave
+      // clients are not Moonlight's FEC queue: both keep full-size datagrams.
+      const bool short_packets = config::stream.video_short_packets && !pyrowave_session && !session->video.cipher;
 
       try {
         std::size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
@@ -2608,10 +2816,11 @@ namespace stream {
             sizeof(frame_header),
             payload_blocksize,
             wire_bytes,
-            // The configured value: oversized frames zero fecPercentage for
+            // The session's value: oversized frames zero fecPercentage for
             // themselves only and must not move the controller's wire floor.
-            config::stream.fec_percentage,
-            min_parity_shards
+            session_fec_percentage,
+            min_parity_shards,
+            wanted_parity_shards
           );
           pacing::adaptive_pacing_events_t events;
           pacing::adaptive_pacing_snapshot_t snapshot;
@@ -2712,6 +2921,11 @@ namespace stream {
         double burst_max_send_ms = 0.0;
         std::size_t burst_fallback_batches = 0;
 
+        // Whether the encoder has already delivered the frame after this one.
+        const auto next_frame_waiting = [&packets] {
+          return packets->peek();
+        };
+
         auto blockIndex = 0;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
           auto packets = (current_payload.size() + (blocksize - 1)) / blocksize;
@@ -2740,12 +2954,29 @@ namespace stream {
 
           frame_fec_latency_logger.first_point_now();
           // If video encryption is enabled, we allocate space for the encryption header before each shard
-          auto shards = fec::encode(current_payload, blocksize, fec_block_percentages[blockIndex], min_parity_shards, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          auto shards = fec::encode(current_payload, blocksize, fec_block_percentages[blockIndex], block_min_parity_shards(packets), session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
           frame_fec_latency_logger.second_point_now_and_log();
+
+          // On a link that lost a packet recently, the parity of a small frame
+          // leaves after it instead of with it (video_pacing_policy.h).
+          const auto parity_trail = pyrowave_session ?
+                                      pacing::parity_trail_t {} :
+                                      pacing::parity_trail_t::of(trail_small_frame_parity && session->video.link_lossy.load(std::memory_order_relaxed), fec_blocks_needed, shards.data_shards, shards.size() - shards.data_shards, session->config.monitor.framerate);
+          std::chrono::steady_clock::time_point parity_trail_start;
 
           // Reserve the entire block before any packet can enter the socket.
           // An aborted frame must not reuse sequence numbers already sent.
           session->video.lowseq = lowseq + shards.size();
+
+          // A block holding one data shard is mostly padding: the shard is zero-filled
+          // up to the negotiated packet size, and Reed-Solomon parity of zeros is
+          // zeros, so every shard of the block ends in the same run of zeros.
+          // Moonlight zero-fills short packets before decoding FEC, which makes the
+          // meaningful prefix alone a lossless encoding of each shard. On a mostly
+          // static desktop nearly every frame is such a block.
+          const std::size_t wire_shard_size = short_packets && shards.data_shards == 1 && current_payload.size() < blocksize ?
+                                                std::max(current_payload.size(), sizeof(video_packet_raw_t)) :
+                                                blocksize;
 
           auto peer_address = session->video.peer.address();
           auto batch_info = platf::batched_send_info_t {
@@ -2801,16 +3032,27 @@ namespace stream {
               session->video.cipher->encrypt(std::string_view {(char *) inspect, (size_t) blocksize}, prefix->tag, (uint8_t *) inspect, &iv);
             }
 
+            // A trailing parity packet is sent by itself, after the data.
+            const bool trailing_parity = parity_trail.active() && std::size_t(x) >= shards.data_shards;
             if (x - next_shard_to_send + 1 >= send_batch_size ||
-                x + 1 == shards.size()) {
+                x + 1 == shards.size() ||
+                (parity_trail.active() && std::size_t(x) + 1 >= shards.data_shards)) {
               if (send_cancelled()) {
                 throw video_send_failed_t {true, unsigned(blockIndex), 0};
+              }
+              if (trailing_parity) {
+                // Wait in short steps: a frame that arrives meanwhile is not
+                // made to wait, the remaining parity then leaves at once.
+                const auto due = parity_trail_start + parity_trail.delay(std::size_t(x) - shards.data_shards);
+                for (auto now = std::chrono::steady_clock::now(); now < due && !next_frame_waiting() && !send_cancelled(); now = std::chrono::steady_clock::now()) {
+                  timer->sleep_for(std::min<std::chrono::nanoseconds>(due - now, 1ms));
+                }
               }
               // Do pacing within the frame.
               // Also trigger pacing before the first send_batch() of the frame
               // to account for the last send_batch() of the previous frame.
-              if (ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
-                  ratecontrol_frame_packets_sent == 0) {
+              else if (ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
+                       ratecontrol_frame_packets_sent == 0) {
                 auto due = ratecontrol_frame_start + ratecontrol_pace.offset(ratecontrol_frame_packets_sent);
 
                 auto now = std::chrono::steady_clock::now();
@@ -2839,27 +3081,29 @@ namespace stream {
               if (!burst_first_send) {
                 burst_first_send = send_start;
               }
-              const auto send_result = send_video_batch(
-                current_batch_size,
-                batch_info.allow_fallback,
-                [&] { return platf::send_batch(batch_info); },
-                [&](std::size_t y) {
-                  auto send_info = platf::send_info_t {
-                    shards.prefix(next_shard_to_send + y),
-                    shards.prefixsize,
-                    shards.data(next_shard_to_send + y),
-                    shards.blocksize,
-                    (uintptr_t) sock.native_handle(),
-                    peer_address,
-                    session->video.peer.port(),
-                    session->localAddress,
-                  };
-                  send_info.send_cancelled = send_cancelled;
-                  return platf::send(send_info);
-                },
-                send_cancelled
-              );
-              burst_fallback_batches += send_result.used_fallback;
+              const auto send_shard = [&](std::size_t y) {
+                auto send_info = platf::send_info_t {
+                  shards.prefix(next_shard_to_send + y),
+                  shards.prefixsize,
+                  shards.data(next_shard_to_send + y),
+                  wire_shard_size,
+                  (uintptr_t) sock.native_handle(),
+                  peer_address,
+                  session->video.peer.port(),
+                  session->localAddress,
+                };
+                send_info.send_cancelled = send_cancelled;
+                return platf::send(send_info);
+              };
+              const bool short_shards = wire_shard_size != blocksize;
+              // A batch is one buffer cut into datagrams of the negotiated size, so
+              // short shards take the per-packet path by design, not as a fallback.
+              bool per_packet = true;
+              const auto send_result = short_shards ?
+                                         send_video_batch(current_batch_size, per_packet, [] { return false; }, send_shard, send_cancelled) :
+                                         send_video_batch(current_batch_size, batch_info.allow_fallback, [&] { return platf::send_batch(batch_info); }, send_shard, send_cancelled);
+              burst_fallback_batches += send_result.used_fallback && !short_shards;
+              frame_bytes_trimmed += send_result.packets_accepted * (blocksize - wire_shard_size);
               frame_packets_accepted += send_result.packets_accepted;
               ratecontrol_group_packets_sent += send_result.packets_accepted;
               ratecontrol_frame_packets_sent += send_result.packets_accepted;
@@ -2874,6 +3118,9 @@ namespace stream {
               const double send_ms = std::chrono::duration<double, std::milli>(burst_last_return - send_start).count();
               burst_send_ms += send_ms;
               burst_max_send_ms = std::max(burst_max_send_ms, send_ms);
+              if (std::size_t(x) + 1 == shards.data_shards) {
+                parity_trail_start = burst_last_return;
+              }
 
               next_shard_to_send = x + 1;
             }
@@ -2897,6 +3144,20 @@ namespace stream {
         });
 
         session->video.lowseq = lowseq;
+
+        {
+          const auto sent_at = std::chrono::steady_clock::now();
+          if (packet->is_idr()) {
+            session->video.idr_spacing.on_key_frame_sent(
+              sent_at,
+              frame_packets_accepted * bytes_per_packet - frame_bytes_trimmed,
+              session->video.pacing_bitrate_kbps.load(std::memory_order_relaxed)
+            );
+          }
+          if (session->video.idr_spacing.take_due(sent_at)) {
+            session->video.idr_events->raise(true);
+          }
+        }
 
         if (burst_first_send) {
           const double burst_ms = std::chrono::duration<double, std::milli>(burst_last_return - *burst_first_send).count();
@@ -3368,12 +3629,14 @@ namespace stream {
     auto start_time = std::chrono::steady_clock::now();
     auto current_time = start_time;
 
-    while (current_time - start_time < config::stream.ping_timeout) {
+    while (current_time - start_time < timeout) {
+      const auto state=session->state.load(std::memory_order_acquire);
+      if(state==session::state_e::STOPPING || state==session::state_e::STOPPED)return -1;
       auto delta_time = current_time - start_time;
 
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
+      auto msg_opt = messages->pop(std::min(timeout - delta_time,std::chrono::steady_clock::duration(100ms)));
       if (!msg_opt) {
-        break;
+        current_time=std::chrono::steady_clock::now();continue;
       }
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
@@ -3420,7 +3683,11 @@ namespace stream {
     while_starting_do_nothing(session->state);
 
     auto ref = broadcast.ref();
-    const auto ping_error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout);
+    // The client initializes its decoder after RTSP admission and before its
+    // first media ping. Cold/resumed hardware codecs can exceed the steady
+    // connection timeout; do not disconnect an authenticated starting session.
+    const auto initial_timeout=std::max(config::stream.ping_timeout,std::chrono::milliseconds(30000));
+    const auto ping_error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, initial_timeout);
     if (ping_error < 0) {
       return;
     }
@@ -3442,7 +3709,8 @@ namespace stream {
     while_starting_do_nothing(session->state);
 
     auto ref = broadcast.ref();
-    auto error = recv_ping(session, ref, socket_e::audio, session->audio.ping_payload, session->audio.peer, config::stream.ping_timeout);
+    const auto initial_timeout=std::max(config::stream.ping_timeout,std::chrono::milliseconds(30000));
+    auto error = recv_ping(session, ref, socket_e::audio, session->audio.ping_payload, session->audio.peer, initial_timeout);
     if (error < 0) {
       return;
     }
@@ -3799,6 +4067,7 @@ namespace stream {
       // Publish shutdown effects before STOPPING lets the control owner detach
       // this session. The first cancellation keeps its original reason.
       input::reset(session.input);
+      microphone::stop(session.microphone_session);
       session.shutdown_event->raise(true);
       session.state.store(state_e::STOPPING, std::memory_order_release);
     }
@@ -3823,6 +4092,7 @@ namespace stream {
 
       // Release input before any potentially hung capture joins.
       input::reset(session.input);
+      microphone::stop(session.microphone_session);
 
       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
@@ -3972,6 +4242,7 @@ namespace stream {
 
     int start(session_t &session, const std::string &addr_string) {
       session.input = input::alloc(session.mail, session.config.guide_button, session.config.gcpersist);
+      input::set_client_permissions(session.input,session.client_permission);
 
       // Preserve each protocol's original startup bitrate choice. Runtime
       // bitrate changes update this atomic alongside the monitor metadata.
@@ -3984,6 +4255,14 @@ namespace stream {
       // PyroWave keeps its own pacing; the controller only serves ordinary video.
       session.video.adaptive_pacing_enabled = config::stream.host_adaptive_pacing && !pyrowave_session;
       session.video.adaptive_pacing = pacing::adaptive_pacing_t {session.video.adaptive_pacing_enabled};
+      // The controller reads silence as a clean link, which only holds for a
+      // client that reports the blocks it had to recover (ML_FF_FEC_STATUS).
+      const bool client_reports_fec = (session.config.mlFeatureFlags & ML_FF_FEC_STATUS) != 0;
+      session.video.adaptive_fec = pacing::adaptive_fec_t {config::stream.host_adaptive_fec && !pyrowave_session && client_reports_fec, config::stream.fec_percentage, config::stream.video_loss_protection};
+      session.video.fec_percentage.store(config::stream.fec_percentage, std::memory_order_relaxed);
+      session.video.fec_min_parity.store(std::max(session.config.minRequiredFecPackets, 0), std::memory_order_relaxed);
+      // Every PyroWave frame is a key frame already.
+      session.video.idr_spacing.reset(config::stream.video_key_frame_spacing && !pyrowave_session);
 
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {
@@ -4002,12 +4281,6 @@ namespace stream {
       }
 #endif
 
-      // Insert this session into the session list
-      {
-        auto lg = session.broadcast_ref->control_server._sessions.lock();
-        session.broadcast_ref->control_server._sessions->push_back(&session);
-      }
-
       auto addr = boost::asio::ip::make_address(addr_string);
       session.video.peer.address(addr);
       session.video.peer.port(0);
@@ -4018,13 +4291,31 @@ namespace stream {
       }
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
-
-      if (!session.audio_disabled) {
-        session.audioThread = std::thread {audioThread, &session};
+      session.microphone_session=microphone::attach(session.microphone_token,net::addr_to_normalized_string(addr));
+      // Publish a fully initialized session to the already-running control worker.
+      {
+        auto lg=session.broadcast_ref->control_server._sessions.lock();
+        session.broadcast_ref->control_server._sessions->push_back(&session);
       }
-      session.videoThread = std::thread {videoThread, &session};
 
-      session.state.store(state_e::RUNNING, std::memory_order_relaxed);
+      // The session's threads wait for RUNNING in while_starting_do_nothing().
+      // Left at STOPPED, a thread that ran before the store below took the
+      // session for one that had already ended: it gave up waiting for the
+      // client's ping, and the session either stopped at once or went on
+      // without that thread.
+      session.state.store(state_e::STARTING, std::memory_order_release);
+      {
+        auto not_started = util::fail_guard([&]() {
+          session.state.store(state_e::STOPPED, std::memory_order_release);
+        });
+        if (!session.audio_disabled) {
+          session.audioThread = std::thread {audioThread, &session};
+        }
+        session.videoThread = std::thread {videoThread, &session};
+        not_started.disable();
+      }
+
+      session.state.store(state_e::RUNNING, std::memory_order_release);
 
       // Record session in persistent history
       {
@@ -4281,6 +4572,8 @@ namespace stream {
 #endif
 
       session->control.connect_data = launch_session.control_connect_data;
+      session->microphone_token=launch_session.microphone_token;
+      session->client_permission=launch_session.client_permission;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback, platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY, false);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
       session->control.legacy_input_enc_iv = launch_session.iv;

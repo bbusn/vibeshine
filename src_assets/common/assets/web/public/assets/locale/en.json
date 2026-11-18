@@ -379,7 +379,6 @@
     "app_focus_timeout_secs_desc": "Wait for the game window and reapply focus within this time (0 disables automatic focus).",
     "app_focus_exit_on_first": "Stop after the first successful focus",
     "app_focus_exit_on_first_desc": "Stop once a game window reaches the foreground; otherwise continue until the focus count or timeout is reached.",
-
     "amf": {
       "quality": "AMF Usage",
       "rate_control": "AMF Rate Control"
@@ -906,6 +905,24 @@
     "control_peer_timeout_desc": "Host ENet control retry timeout in milliseconds (0 to 86399999). 0 keeps the default thresholds of 5 and 30 seconds. To tolerate network drops, also raise Ping Timeout and use a client with a matching retry window. Explicit termination is unaffected.",
     "ping_timeout": "Ping Timeout",
     "ping_timeout_desc": "How long to wait in milliseconds for data from moonlight before shutting down the stream",
+    "host_adaptive_fec": "Adaptive Error Correction",
+    "host_adaptive_fec_desc": "Performance: less data on a clean link, more protection on a lossy one. Parity packets start at the FEC Percentage, drift down to 10% while the client reports no loss, and rise at once to one and a half times the measured loss plus five points, 50% at most, when it does. After 20 seconds without loss, small frames carry one parity packet instead of two. Only clients that report their losses are affected.",
+    "video_short_packets": "Short Packets for Small Frames",
+    "video_short_packets_desc": "Performance: a frame that fits one packet is sent at its real size instead of being padded to a full packet, and so are its parity packets. On a still desktop this removes most of the video traffic. Disable only for a client that mishandles short packets. Encrypted video and PyroWave always use full packets.",
+    "video_key_frame_spacing": "Key Frame Spacing",
+    "video_key_frame_spacing_desc": "Quality: on a narrow or lossy link, a client's request for a key frame is held until the previous key frame can have arrived, so key frames stop piling up and freezing the picture. No request is dropped, and none is held for more than one second.",
+    "video_adaptive_resolution": "Adaptive Resolution",
+    "video_adaptive_resolution_desc": "Performance: when the bitrate is too low for the picture (the encoder's quantiser stays high), the stream is encoded with fewer pixels and the client stretches it back: fewer blocks and smears on a poor connection, a softer picture while it lasts. The full size returns when the bitrate allows. Only for clients that announce they can follow.",
+    "video_loss_protection": "Loss Protection",
+    "video_loss_protection_desc": "Quality: fewer skipped frames on a link that loses packets, with adaptive error correction. When the client had to give up a frame for want of a few packets, every frame large enough gets that many parity packets (up to 6, and at most half of its data packets) for at least a minute. A link that loses a packet again soon after its protection was relaxed waits longer before the next relaxation, up to ten minutes. On a link without loss nothing changes. Costs data only while the link is losing packets: up to half as much again on medium frames.",
+    "video_equal_packets": "Evenly Sized Packets",
+    "video_equal_packets_desc": "Performance: each frame is divided evenly over its packets instead of zero-filling the last one, and the parity packets shrink with them. At a high frame rate and a low bitrate this removes 5 to 40 % of the data actually sent, at no cost in quality, encrypted streams included. Only for clients that announce they can follow.",
+    "video_quality_cap": "Quality Cap",
+    "video_quality_cap_desc": "Performance: quantiser floor, 0 off, 1 light, 2 medium, 3 strong. Bits that no longer improve the picture are left unsent: easy content uses far less data, demanding content is unchanged. Stronger levels save more and soften fine detail. A client may ask for a stronger level than the one set here.",
+    "nvenc_reference_frames": "Reference Frames per Frame",
+    "nvenc_reference_frames_desc": "Quality: how many earlier frames each H.264/HEVC frame may predict from, 1 to 4. More saves a few percent of bitrate at equal quality, mostly on desktop content, for a slightly slower encode.",
+    "nvenc_hevc_rfi_reach": "Longer HEVC Recovery Window",
+    "nvenc_hevc_rfi_reach_desc": "Quality: at 90 FPS and above, the encoder keeps more reference frames (8 at 90 FPS, 10 at 120 FPS) so a lost frame can still be repaired without a key frame after an ordinary internet round trip.",
     "video_max_batch_size_kb": "Max Video Batch Size",
     "video_max_batch_size_kb_desc": "Maximum size in KiB for each outgoing video send batch. The default is 64 KiB. Lower values can improve stream stability on cheaper switches, routers, and Wi-Fi gear, at the cost of less than 1 ms of extra host-side delay. PyroWave resolves its batch size automatically.",
     "pacing_batch_demand_limit": "Demand-Based Pacing and Batch Sizing",
@@ -1309,7 +1326,10 @@
     "status_all": "All clients",
     "status_connected": "Connected",
     "status_label": "Status",
-    "status_offline": "Offline"
+    "status_offline": "Offline",
+    "allow_clipboard_read": "Copy text to client",
+    "allow_file_download": "File downloads",
+    "allow_file_upload": "Files sent to this PC"
   },
   "host": {
     "title": "Host System",

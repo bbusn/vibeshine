@@ -107,6 +107,8 @@ namespace nvhttp {
         std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response>,
         std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response>>
         response;
+      std::vector<decltype(response)> duplicate_responses;
+      std::string approved_response;
       std::string salt = {};
     } async_insert_pin;
 
@@ -208,6 +210,9 @@ namespace nvhttp {
   // Administrator opt-in, separate from permission to stream. New and legacy
   // pairings deny power control unless this grant was explicitly persisted.
   bool set_client_sleep_allowed(std::string_view uuid, bool allowed);
+  bool set_client_clipboard_read(std::string_view uuid, bool allowed);
+  bool set_client_file_download(std::string_view uuid, bool allowed);
+  bool set_client_file_upload(std::string_view uuid, bool allowed);
   bool has_client_uuid(std::string_view uuid);
   std::string get_cert_by_uuid(std::string_view uuid);
 

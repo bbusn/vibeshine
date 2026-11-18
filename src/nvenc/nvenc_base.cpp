@@ -4,6 +4,8 @@
  */
 // this include
 #include "nvenc_base.h"
+
+#include "src/video_quality_cap.h"
 #include "nvenc_api.h"
 
 // standard includes
@@ -103,6 +105,57 @@ namespace {
       default:
         return "Unknown";
     }
+  }
+
+  /**
+   * @brief Reference buffer size for an HEVC stream whose client leaves the choice to the host.
+   *
+   * Reference frame invalidation can only fall back to a frame that is still in
+   * the buffer. The client's request arrives a network round trip after the
+   * loss, and every frame encoded meanwhile counts against the buffer, so a size
+   * that suits 60 fps runs out at 90 or 120 fps and each loss then costs an IDR
+   * frame. Keep the reach of five frames at 60 fps (about 83 ms) in time instead,
+   * within the buffer a conforming decoder provides for the level this stream
+   * needs (ITU-T H.265, A.4.1 and A.4.2).
+   */
+  uint32_t hevc_rfi_dpb_frames(int framerate, uint32_t width, uint32_t height) {
+    constexpr uint32_t frames_at_60_fps = 5;
+    const auto fps = static_cast<uint32_t>(std::max(framerate, 1));
+    const uint32_t wanted = std::max(frames_at_60_fps, (fps * frames_at_60_fps + 59) / 60);
+
+    // Largest picture and luma sample rate of each level from 3 up.
+    struct level_t {
+      uint64_t max_luma_ps;
+      uint64_t max_luma_sr;
+    };
+    constexpr level_t levels[] = {
+      {552960, 16588800},  // 3
+      {983040, 33177600},  // 3.1
+      {2228224, 66846720},  // 4
+      {2228224, 133693440},  // 4.1
+      {8912896, 267386880},  // 5
+      {8912896, 534773760},  // 5.1
+      {8912896, 1069547520},  // 5.2
+      {35651584, 1069547520},  // 6
+      {35651584, 2139095040},  // 6.1
+      {35651584, 4278190080},  // 6.2
+    };
+    const uint64_t luma_ps = uint64_t(width) * height;
+    const uint64_t luma_sr = luma_ps * fps;
+    uint64_t max_luma_ps = 35651584;
+    for (const auto &level : levels) {
+      if (luma_ps <= level.max_luma_ps && luma_sr <= level.max_luma_sr) {
+        max_luma_ps = level.max_luma_ps;
+        break;
+      }
+    }
+
+    // MaxDpbSize with maxDpbPicBuf = 6. It includes the picture being decoded.
+    const uint32_t max_dpb_size = luma_ps <= max_luma_ps / 4     ? 16 :
+                                  luma_ps <= max_luma_ps / 2     ? 12 :
+                                  luma_ps <= max_luma_ps * 3 / 4 ? 8 :
+                                                                   6;
+    return std::min(wanted, max_dpb_size - 1);
   }
 
   std::optional<GUID> encode_guid_from_video_format(int video_format) {
@@ -520,12 +573,19 @@ namespace nvenc {
         encoder_params.rfi = false;
       }
       encoder_params.ref_frames_in_dpb = ref_frames_option;
-      // This limits ref frames any frame can use to 1, but allows larger buffer size for fallback if some frames are invalidated through rfi
-      L0_option = NV_ENC_NUM_REF_FRAMES_1;
+      // One reference per frame unless reference_frames asks for more; the buffer is larger either
+      // way so that a fallback remains when frames are invalidated through rfi
+      const auto wanted = static_cast<uint32_t>(std::clamp(config.reference_frames, 1, 4));
+      L0_option = wanted > 1 && ref_frames_option >= wanted ? static_cast<NV_ENC_NUM_REF_FRAMES>(wanted) : NV_ENC_NUM_REF_FRAMES_1;
     };
 
     auto set_minqp_if_enabled = [&](int value) {
-      if (config.enable_min_qp) {
+      // A session's quality cap is a floor of its own, whatever enable_min_qp says.
+      const int capped = video::quality_cap::min_qp(client_config.quality_cap, client_config.videoFormat);
+      if (capped > 0) {
+        value = config.enable_min_qp ? std::max(value, capped) : capped;
+      }
+      if (config.enable_min_qp || capped > 0) {
         enc_config.rcParams.enableMinQP = 1;
         enc_config.rcParams.minQP.qpInterP = value;
         enc_config.rcParams.minQP.qpIntra = value;
@@ -637,7 +697,11 @@ namespace nvenc {
             format_config.outputBitDepth = NV_ENC_BIT_DEPTH_8;
           }
 #endif
-          set_ref_frames(format_config.maxNumRefFramesInDPB, format_config.numRefL0, 5);
+          set_ref_frames(
+            format_config.maxNumRefFramesInDPB,
+            format_config.numRefL0,
+            config.hevc_rfi_reach ? hevc_rfi_dpb_frames(client_config.framerate, encoder_params.width, encoder_params.height) : 5
+          );
           set_minqp_if_enabled(config.min_qp_hevc);
           fill_h264_hevc_vui(format_config.hevcVUIParameters);
 #if NVENCAPI_MAJOR_VERSION >= 13
@@ -807,6 +871,8 @@ namespace nvenc {
     saved_init_params = init_params;
     current_enc_config = enc_config;
     saved_init_params.encodeConfig = &current_enc_config;
+    created_bitrate_bps = enc_config.rcParams.averageBitRate;
+    created_vbv_bits = enc_config.rcParams.vbvBufferSize;
 
     if (async_event_handle) {
       NV_ENC_EVENT_PARAMS event_params = {api::event_params_version(selected_api_version)};
@@ -1057,6 +1123,7 @@ namespace nvenc {
       lock_bitstream.pictureType == NV_ENC_PIC_TYPE_IDR,
       encoder_state.rfi_needs_confirmation,
     };
+    encoded_frame.average_qp = static_cast<int>(lock_bitstream.frameAvgQP);
 
     if (encoder_state.rfi_needs_confirmation) {
       // Invalidation request has been fulfilled, and video network packet will be marked as such
@@ -1149,8 +1216,11 @@ namespace nvenc {
 
     // Scale the VBV buffer with the bitrate so the rate controller keeps a comparable buffering
     // window (mirrors the create_encoder VBV sizing), with a floor to avoid an undersized buffer.
-    if (enc_config.rcParams.vbvBufferSize > 0 && prev_bitrate_bps > 0) {
-      const uint64_t scaled = static_cast<uint64_t>(new_bitrate_bps) * current_enc_config.rcParams.vbvBufferSize / prev_bitrate_bps;
+    // Scale from the values the encoder was created with: scaling from the previous change
+    // would carry the floor of a low bitrate into every later raise and leave the encoder
+    // with a VBV many frames deep, which is latency.
+    if (created_vbv_bits > 0 && created_bitrate_bps > 0) {
+      const uint64_t scaled = static_cast<uint64_t>(new_bitrate_bps) * created_vbv_bits / created_bitrate_bps;
       enc_config.rcParams.vbvBufferSize = static_cast<uint32_t>(std::max<uint64_t>(scaled, 100u * 1000u));
     }
 
@@ -1158,23 +1228,30 @@ namespace nvenc {
     reconfigure_params.reInitEncodeParams = saved_init_params;
     reconfigure_params.reInitEncodeParams.encodeConfig = &enc_config;
 
-    // When raising the ceiling, reset the rate controller and force an IDR so the higher bitrate
-    // takes effect immediately instead of draining the old VBV first.
-    if (new_bitrate_bps > prev_bitrate_bps) {
+    // Neither direction resets the encoder. With a VBV of about one frame the rate
+    // controller follows a higher budget from the next frame on, and a client
+    // that adapts to the network raises the bitrate often: an IDR per step would
+    // be a recurring quality dip squeezed into one frame's budget.
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
+      if (new_bitrate_bps <= prev_bitrate_bps) {
+        BOOST_LOG(error) << "NvEnc: nvEncReconfigureEncoder() for " << bitrate_kbps << " kbps failed: " << last_nvenc_error_string;
+        return false;
+      }
+      // A driver that refuses to raise a live encoder still accepts a reset one.
+      BOOST_LOG(warning) << "NvEnc: raising the bitrate to " << bitrate_kbps << " kbps needs an encoder reset: " << last_nvenc_error_string;
       reconfigure_params.resetEncoder = 1;
       reconfigure_params.forceIDR = 1;
-    }
-
-    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
-      BOOST_LOG(error) << "NvEnc: nvEncReconfigureEncoder() for " << bitrate_kbps << " kbps failed: " << last_nvenc_error_string;
-      return false;
+      if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
+        BOOST_LOG(error) << "NvEnc: nvEncReconfigureEncoder() for " << bitrate_kbps << " kbps failed: " << last_nvenc_error_string;
+        return false;
+      }
     }
 
     current_enc_config.rcParams.averageBitRate = new_bitrate_bps;
     current_enc_config.rcParams.maxBitRate = new_bitrate_bps;
     current_enc_config.rcParams.vbvBufferSize = enc_config.rcParams.vbvBufferSize;
 
-    BOOST_LOG(info) << "NvEnc: " << (is_hevc ? "HEVC" : "H.264/AV1") << " bitrate reconfigured to " << bitrate_kbps << " kbps";
+    BOOST_LOG(debug) << "NvEnc: " << (is_hevc ? "HEVC" : "H.264/AV1") << " bitrate reconfigured to " << bitrate_kbps << " kbps";
     return true;
   }
 

@@ -206,6 +206,10 @@ namespace nvenc {
     // saved_init_params.encodeConfig points at current_enc_config.
     NV_ENC_INITIALIZE_PARAMS saved_init_params {};
     NV_ENC_CONFIG current_enc_config {};
+    // Bitrate and VBV size the encoder was created with. set_bitrate() scales the VBV
+    // from this pair, never from the previous change, so its floor cannot compound.
+    uint32_t created_bitrate_bps = 0;
+    uint32_t created_vbv_bits = 0;
 
     bool hdr_metadata_valid = false;
     SS_HDR_METADATA hdr_metadata {};

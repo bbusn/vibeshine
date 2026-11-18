@@ -1,0 +1,2 @@
+$ErrorActionPreference='Stop'
+@{services=@(Get-Service AudioSrv,AudioEndpointBuilder|Select-Object Name,Status);drivers=@(Get-CimInstance Win32_PnPEntity|Where-Object {$_.Name -like '*VB-Audio*' -or $_.Name -like '*CABLE*'}|Select-Object Name,PNPDeviceID,ConfigManagerErrorCode);endpoints=@(& C:\ApolloMicrophoneTest\vibeshine-microphone-endpoint.exe --all 2>&1|ForEach-Object {[string]$_});secureBoot=[bool](Confirm-SecureBootUEFI)}|ConvertTo-Json -Depth 4 -Compress

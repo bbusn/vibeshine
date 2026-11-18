@@ -2599,6 +2599,9 @@ namespace confighttp {
       }
 
       const bool has_device_fields =
+        input_tree.contains("allow_clipboard_read") ||
+        input_tree.contains("allow_file_download") ||
+        input_tree.contains("allow_file_upload") ||
         input_tree.contains("name") ||
         input_tree.contains("display_mode") ||
         input_tree.contains("output_name_override") ||
@@ -2643,6 +2646,21 @@ namespace confighttp {
         }
       }
 
+      if(input_tree.contains("allow_clipboard_read")) {
+        if(!input_tree["allow_clipboard_read"].is_boolean()) {bad_request(response,request,"allow_clipboard_read must be a boolean");return;}
+        if(!nvhttp::set_client_clipboard_read(uuid,input_tree["allow_clipboard_read"].get<bool>())) {output_tree["status"]=false;send_response(response,output_tree);return;}
+        if(input_tree.size()==2) {output_tree["status"]=true;send_response(response,output_tree);return;}
+      }
+      if(input_tree.contains("allow_file_download")) {
+        if(!input_tree["allow_file_download"].is_boolean()) {bad_request(response,request,"allow_file_download must be a boolean");return;}
+        if(!nvhttp::set_client_file_download(uuid,input_tree["allow_file_download"].get<bool>())) {output_tree["status"]=false;send_response(response,output_tree);return;}
+        if(input_tree.size()==2) {output_tree["status"]=true;send_response(response,output_tree);return;}
+      }
+      if(input_tree.contains("allow_file_upload")) {
+        if(!input_tree["allow_file_upload"].is_boolean()) {bad_request(response,request,"allow_file_upload must be a boolean");return;}
+        if(!nvhttp::set_client_file_upload(uuid,input_tree["allow_file_upload"].get<bool>())) {output_tree["status"]=false;send_response(response,output_tree);return;}
+        if(input_tree.size()==2) {output_tree["status"]=true;send_response(response,output_tree);return;}
+      }
       const std::string name = input_tree.value("name", "");
       const std::string display_mode = input_tree.value("display_mode", "");
       const std::string output_name_override = input_tree.value("output_name_override", "");

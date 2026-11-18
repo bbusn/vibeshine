@@ -68,10 +68,11 @@ namespace stream::broadcast_runtime {
     int updated = 0;
     for (auto &session : sessions) {
       if (matches(session)) {
-        session.bitrate.get() = bitrate_kbps;
+        const int encoder_kbps = session.encoder_bitrate ? std::max(session.encoder_bitrate(bitrate_kbps), 1) : bitrate_kbps;
+        session.bitrate.get() = encoder_kbps;
         session.client_requested_bitrate.get() = bitrate_kbps;
-        session.pacing_bitrate_kbps.get().store(bitrate_kbps, std::memory_order_relaxed);
-        session.bitrate_events->raise(bitrate_kbps);
+        session.pacing_bitrate_kbps.get().store(encoder_kbps, std::memory_order_relaxed);
+        session.bitrate_events->raise(encoder_kbps);
         ++updated;
       }
     }

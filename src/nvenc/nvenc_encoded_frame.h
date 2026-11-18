@@ -18,6 +18,7 @@ namespace nvenc {
     uint64_t frame_index = 0;
     bool idr = false;
     bool after_ref_frame_invalidation = false;
+    int average_qp = -1;  ///< Average quantiser the rate controller used for the frame.
   };
 
 }  // namespace nvenc
