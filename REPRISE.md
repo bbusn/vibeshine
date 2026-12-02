@@ -10,11 +10,11 @@
 | Moonlight Android | [bbusn/moonlight-android](https://github.com/bbusn/moonlight-android) | [moonlight-stream/moonlight-android v12.2](https://github.com/moonlight-stream/moonlight-android/tree/v12.2), `b48494cb9` | `bbusn` |
 
 ```powershell
-git clone --branch bbusn --recurse-submodules https://github.com/bbusn/vibeshine.git
-git clone --branch bbusn --recurse-submodules https://github.com/bbusn/moonlight-android.git
+git -c core.longpaths=true clone --branch bbusn --recurse-submodules https://github.com/bbusn/vibeshine.git
+git -c core.longpaths=true clone --branch bbusn --recurse-submodules https://github.com/bbusn/moonlight-android.git
 ```
 
-Sur Windows, utiliser un chemin de développement court. Après un changement de branche ou de version, exécuter `git submodule sync --recursive` puis `git submodule update --init --recursive`. Le fork Android contient aussi `native-core`, qui publie l’historique de `moonlight-common-c` et ses modifications locales. La branche Android référence un commit précis de ce noyau. Publier d’abord le noyau lors d’une modification native, puis mettre à jour le pointeur dans la branche Android. Les variantes Android sauvegardées (`principal`, `microphone`, `menu-flottant`) restent accessibles dans son historique.
+Sur Windows, utiliser un chemin de développement court. Après un changement de branche ou de version, exécuter `git submodule sync --recursive` puis `git -c core.longpaths=true submodule update --init --recursive`. Le fork Android contient aussi `native-core`, qui publie l’historique de `moonlight-common-c` et ses modifications locales. La branche Android référence un commit précis de ce noyau. Publier d’abord le noyau lors d’une modification native, puis mettre à jour le pointeur dans la branche Android. Les variantes Android sauvegardées (`principal`, `microphone`, `menu-flottant`) restent accessibles dans son historique.
 
 Pour retrouver ce qui a changé, comparer `9c02f262a..bbusn` dans Vibeshine et `b48494cb9..bbusn` dans Android. Les fiches en français de `docs/` décrivent le micro, les permissions, le menu flottant, les raccourcis et les adaptations de débit. Préférer un merge explicite des mises à jour amont après compilation et vérification des deux côtés.
 
@@ -80,4 +80,4 @@ Installer les APK debug et d’instrumentation avec `adb`, autoriser le micropho
 
 Conserver à part le keystore Android `.p12`, son mot de passe dans le gestionnaire, un APK signé de référence et les configurations, certificats TLS et appairages nécessaires en production. Le fichier de mot de passe `.password.dpapi` dépend du compte et de la machine. N’ajouter aux forks ni données de validation privées, ni images de VM, ni fichiers d’identification, ni clés de signature.
 
-Le dossier initial mesurait 100,8 Gio en taille logique. La VM Hyper-V de test représentait 55,7 Gio, les trois AVD 16,3 Gio logiques, les téléchargements du labo et le banc vidéo environ 11 Gio, les caches et sorties de build environ 3,8 Gio, le kit Windows 4,5 Gio et les copies de déploiement environ 1 Gio. Ces éléments se recréent à partir des procédures ci-dessus ou s’archivent séparément en cas de besoin. Seuls les deux dépôts de code et ce guide sont nécessaires à une copie de travail. Apollo était un ancien projet de test et de déploiement. Sur la machine auditée, `SunshineService` tourne depuis l’installation de Vibeshine et `ApolloService` était arrêté.
+Le dossier initial mesurait 100,8 Gio en taille logique. La VM Hyper-V de test représentait 55,7 Gio, les trois AVD 16,3 Gio logiques, les téléchargements du labo et le banc vidéo environ 11 Gio, les caches et sorties de build environ 3,8 Gio, le kit Windows 4,5 Gio et les copies de déploiement environ 1 Gio. Ces éléments se recréent à partir des procédures ci-dessus ou s’archivent séparément en cas de besoin. Seuls les deux dépôts de code et ce guide sont nécessaires à une copie de travail. Apollo était un ancien projet de test et de déploiement. Sur la machine auditée, `SunshineService` tourne depuis l’installation `C:\Program Files\MoonlightMic` et `ApolloService` était arrêté.
