@@ -83,7 +83,7 @@ Modèle en boucle fermée (`tools/tests/loss_protection_checks.cpp` : le vrai co
 
 Le gain est net sur des pertes au hasard pour les images moyennes (parité qui passe de 37 % à 50 % des données), et sur les petites images face aux coupures courtes. Contre une coupure de 3 ms ou plus, aucune règle de parité ne sauve une image plus grande : la coupure emporte l’image et sa parité. Sur une liaison sans perte, les paquets envoyés sont exactement les mêmes.
 
-Écarté après simulation (`.worktrees/microphone-speech/codec-bench/loss_patterns.py`) : étaler tous les paquets d’une image sur la période d’image. Cela aide contre des coupures d’une milliseconde, mais ajoute 5 à 10 ms de latence à chaque image, touche davantage d’images à chaque coupure et en perd plus dès que la coupure dépasse ce que la parité couvre (29 → 40 images perdues par minute pour des images de 17 paquets et des coupures de 3 ms).
+Écarté après simulation (`tools/codec-bench/loss_patterns.py`) : étaler tous les paquets d’une image sur la période d’image. Cela aide contre des coupures d’une milliseconde, mais ajoute 5 à 10 ms de latence à chaque image, touche davantage d’images à chaque coupure et en perd plus dès que la coupure dépasse ce que la parité couvre (29 → 40 images perdues par minute pour des images de 17 paquets et des coupures de 3 ms).
 
 Non vérifié sur une liaison réelle qui perd des paquets : le laboratoire n’en a pas. La première session sur une mauvaise connexion laissera les lignes « Video loss in the last minute » dans le journal, qui diront si les pertes sont isolées (blocs reconstruits ou abandonnés, suites d’une image) ou des coupures (suites de plusieurs images), donc ce que cette option peut rattraper.
 

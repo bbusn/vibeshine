@@ -16,7 +16,7 @@ Les deux premières sont actives d’office avec un client à jour : elles ne re
 
 ## Ce que mesure le banc
 
-`.worktrees/microphone-speech/codec-bench/bench.py` encode huit séquences publiques (Xiph.org, jeu de test AOM : cinq jeux, trois contenus d’écran, 1080p à 60 ou 30 images/s) avec NVENC sur la RTX 3070, dans la forme que l’hôte utilise — débit constant, tampon d’une image, aucun réordonnancement, GOP infini — puis compare chaque image décodée à la source (VMAF, PSNR). L’image-clé initiale et les vingt premières images sont exclues : un flux ne recommence jamais. Les chiffres « BD-rate » ci-dessous sont l’écart de débit à qualité égale, en moyenne sur quatre débits (1 à 6 Mbps) et les huit séquences ; négatif = moins de bits.
+`tools/codec-bench/bench.py` encode huit séquences publiques (Xiph.org, jeu de test AOM : cinq jeux, trois contenus d’écran, 1080p à 60 ou 30 images/s) avec NVENC sur la RTX 3070, dans la forme que l’hôte utilise — débit constant, tampon d’une image, aucun réordonnancement, GOP infini — puis compare chaque image décodée à la source (VMAF, PSNR). L’image-clé initiale et les vingt premières images sont exclues : un flux ne recommence jamais. Les chiffres « BD-rate » ci-dessous sont l’écart de débit à qualité égale, en moyenne sur quatre débits (1 à 6 Mbps) et les huit séquences ; négatif = moins de bits.
 
 Ce sont des séquences de deux secondes en 1080p : elles classent les réglages, elles ne prédisent pas un débit sur la tablette. En bits par pixel, 2 Mbps en 1080p60 correspondent à peu près à 6 Mbps en 1600p90.
 
